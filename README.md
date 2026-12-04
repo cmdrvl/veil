@@ -18,7 +18,7 @@ tools, enforcing a clean boundary between orchestration and data access.
   place
 - `airlock` proves what derived artifacts later crossed the model boundary
 
-> **Try the interactive browser simulator:** Step through `veil`'s local CLI rules offline at **[cmdrvl.com/tools/veil/](https://cmdrvl.com/tools/veil/)** (zero uploads; runs as a browser simulator of the native CLI) · Browse all 15 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)**.
+> **Try the interactive browser simulator:** Step through `veil`'s local CLI rules offline at **[cmdrvl.com/tools/veil/](https://cmdrvl.com/tools/veil/)** (zero uploads; runs as a browser simulator of the native CLI) · Browse all 17 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)**.
 
 ---
 
@@ -1527,8 +1527,10 @@ For the full toolchain guide, see the [Agent Operator Guide](https://github.com/
 - **`rvl`** ([demo](https://cmdrvl.com/tools/rvl/) · [GitHub](https://github.com/cmdrvl/rvl)) — rank the smallest set of numeric cells explaining >=95% of change
 - **`pack`** ([demo](https://cmdrvl.com/tools/pack/) · [GitHub](https://github.com/cmdrvl/pack)) — seal locks, reports, and profiles into an offline-verifiable evidence pack
 
-Browse all 15 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)** or inspect the full open-source suite at **[github.com/cmdrvl](https://github.com/cmdrvl)**.
+**Pairing with hosted data & MCPs:** `veil` guards sensitive local files on your workstation. When an agent combines local files with external public records, pair it with governed hosted MCPs in the [**CMD+RVL MCP catalog**](https://cmdrvl.com/mcp-servers/) ([**Evidence MCP**](https://cmdrvl.com/tools/evidence/), [**EDGAR MCP**](https://cmdrvl.com/tools/edgar/), [**Data MCP**](https://cmdrvl.com/tools/data/)) and [**airlock**](https://cmdrvl.com/tools/airlock/) egress manifests. See how `veil` + `portal` + `airlock` work together in [AI Needs More Structure](https://cmdrvl.com/blog/ai-needs-more-structure/) and [Open AI Stack vs. Hosted Workspaces](https://cmdrvl.com/compare/).
+
+Browse all 17 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)** or inspect the full open-source suite at **[github.com/cmdrvl](https://github.com/cmdrvl)**.
 
 ---
 
-*`veil` is part of the open-source toolchain from the [CMD+RVL](https://cmdrvl.com) lineage and AI enablement practice. MIT-licensed. Contributions welcome from any practice or stack.*
+*`veil` is part of the open-source toolchain from [CMD+RVL](https://cmdrvl.com) ([CLI demos](https://cmdrvl.com/tools/) · [MCP servers](https://cmdrvl.com/mcp-servers/) · [workshops & engagements](https://cmdrvl.com/packages/)). MIT-licensed. Contributions welcome from any practice or stack.*
