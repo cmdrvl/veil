@@ -18,6 +18,8 @@ tools, enforcing a clean boundary between orchestration and data access.
   place
 - `airlock` proves what derived artifacts later crossed the model boundary
 
+> **Try the interactive browser simulator:** Step through `veil`'s local CLI rules offline at **[cmdrvl.com/tools/veil/](https://cmdrvl.com/tools/veil/)** (zero uploads; runs as a browser simulator of the native CLI) · Browse all 15 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)**.
+
 ---
 
 ## The Problem
@@ -1513,6 +1515,19 @@ Agent never touches documents. It writes a deterministic pipeline script that th
 MIT
 
 For the full toolchain guide, see the [Agent Operator Guide](https://github.com/cmdrvl/.github/blob/main/profile/AGENT_PROMPT.md). Run `veil --describe` for this tool's machine-readable contract.
+
+---
+
+## Part of the CMD+RVL Open-Source Suite
+
+- **Interactive browser simulator: [cmdrvl.com/tools/veil/](https://cmdrvl.com/tools/veil/)**
+- **`airlock`** ([simulator](https://cmdrvl.com/tools/airlock/) · [GitHub](https://github.com/cmdrvl/airlock)) — record and Ed25519-sign the exact payload fragments crossing a model boundary
+- **`vacuum`** ([simulator](https://cmdrvl.com/tools/vacuum/) · [GitHub](https://github.com/cmdrvl/vacuum)) — survey local directories into a deterministic sorted JSONL manifest
+- **`shape`** ([demo](https://cmdrvl.com/tools/shape/) · [GitHub](https://github.com/cmdrvl/shape)) — check schema, key, granularity, and type comparability before diffing
+- **`rvl`** ([demo](https://cmdrvl.com/tools/rvl/) · [GitHub](https://github.com/cmdrvl/rvl)) — rank the smallest set of numeric cells explaining >=95% of change
+- **`pack`** ([demo](https://cmdrvl.com/tools/pack/) · [GitHub](https://github.com/cmdrvl/pack)) — seal locks, reports, and profiles into an offline-verifiable evidence pack
+
+Browse all 15 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)** or inspect the full open-source suite at **[github.com/cmdrvl](https://github.com/cmdrvl)**.
 
 ---
 
