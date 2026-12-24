@@ -447,6 +447,12 @@ fn script_body(
 
         for body in &segment.substitutions {
             script(body, Origin::Subshell, depth + 1, run, out);
+            // Once a nested call exhausts the shared budget, later bodies can
+            // add nothing. Keep the commands already found and the opaque tail
+            // decompose_in adds, without scanning every remaining body again.
+            if run.truncated {
+                break;
+            }
         }
         // The shell opens what a line redirects to itself, whatever its other
         // words turn into below (bd-qe9). Only the words as written show which
@@ -2405,6 +2411,24 @@ mod tests {
             "echo {}",
             "\"a b $(echo c) 'd'\" `e` $f ".repeat(bytes / 27)
         )
+    }
+
+    #[test]
+    fn exhausting_substitution_budget_keeps_the_prefix_and_an_opaque_tail() {
+        let text = format!(
+            "cat protected/first.csv; echo {}; cat protected/last.csv",
+            "$(echo x) ".repeat(MAX_SEGMENTS * 4)
+        );
+        let commands = decompose(&text);
+        assert_eq!(commands[0].argv, ["cat", "protected/first.csv"]);
+        assert!(commands.last().expect("opaque tail").is_opaque());
+        assert!(
+            commands
+                .iter()
+                .filter(|command| !command.is_opaque())
+                .count()
+                <= MAX_SEGMENTS
+        );
     }
 
     /// `count` segments that each carry a nested one (30 x 2 = 60 of the 64
