@@ -152,7 +152,7 @@
       "options": [
         { "name": "json", "flag": "--json", "type": "flag", "description": "Emit recent audit entries as JSON" },
         { "name": "validate", "flag": "--validate", "type": "flag", "description": "Instead of listing entries, count the audit log's lines by kind (current veil.audit.v2, legacy, unparseable) and list the first 20 unparseable line numbers; takes no --class" },
-        { "name": "class", "flag": "--class", "type": "string", "description": "Only entries of one class: egress (a command that sends a protected path off the machine), or a reason_class: direct_read, argv_path, dynamic_path_unresolvable, mcp_argument (a path handed to an MCP tool in its arguments), script_too_large_to_inspect (a script an interpreter was asked to run that veil did not read), redirect_write (a redirection that would overwrite or add to a file veil would not let the command read, or would write into veil's own protected paths)" }
+        { "name": "class", "flag": "--class", "type": "string", "description": "Only entries of one class: egress (a command that sends a protected path off the machine), or a reason_class: direct_read, argv_path, dynamic_path_unresolvable, mcp_argument (a path handed to an MCP tool in its arguments), script_too_large_to_inspect (a script an interpreter was asked to run that veil did not read), redirect_write (a redirection that would overwrite or add to a file veil would not let the command read, or would write into veil's own protected paths), unsupported_tool (a deliberate refusal of an unsupported Claude tool or Monitor source)" }
       ],
       "read_only": true,
       "guard_preflight_required": true
@@ -180,7 +180,7 @@
     },
     {
       "name": "install",
-      "description": "Install the managed veil PreToolUse hook entries (Read, Grep, Bash, mcp__.*, Write, Edit, MultiEdit, NotebookEdit) into Claude settings (~/.claude/settings.json, or VEIL_CLAUDE_SETTINGS_PATH). Only Read, Grep and Bash are required by operator preflight.",
+      "description": "Install the managed veil PreToolUse hook entries (Read, Grep, Bash, Monitor, mcp__.*, Write, Edit, MultiEdit, NotebookEdit) into Claude settings (~/.claude/settings.json, or VEIL_CLAUDE_SETTINGS_PATH). Move veil off unsupported or unverified matchers while preserving other hooks. Read, Grep and Bash coverage plus verified matcher compatibility are required by operator preflight; Monitor supports command mode only.",
       "read_only": false,
       "guard_preflight_required": false
     },
@@ -224,6 +224,7 @@
     "downstream": ["airlock"]
   },
   "hook_mode": {
+    "unsupported_claude_tools": "Well-formed calls for unsupported Claude tool names, including PowerShell, and Monitor WebSocket sources receive a deliberate deny, with audit reason_class unsupported_tool when logging is enabled. Malformed payloads still exit 2. Other harnesses retain parser errors for unknown tool names. Monitor command mode uses Bash path checks before startup; later output and WebSocket frames are not screened.",
     "usage": "veil < hook-payload.json",
     "stdin": "Claude Code, Gemini CLI, Grok or GitHub Copilot pre-tool hook payload JSON",
     "stdout": "protocol-specific JSON (see `veil --schema`). For a call veil does not block, Claude Code, GitHub Copilot and unknown protocols get nothing at all and exit 0 (no decision, so the harness's own permissions apply); Gemini CLI and Grok get their `allow` reply, which neither reads as approval. A deny is always printed. For a Claude Code Write, Edit, MultiEdit or NotebookEdit call veil only refuses writes to its derived registry and key",

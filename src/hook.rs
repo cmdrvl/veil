@@ -107,13 +107,13 @@ fn parse_snake_case_payload(
     let cwd = required_path(payload, "cwd")?;
     let raw_args = required_json(payload, "tool_input")?;
 
-    if protocol == HookProtocol::ClaudeCode && tool_name.eq_ignore_ascii_case("Monitor") {
+    let monitor = protocol == HookProtocol::ClaudeCode && tool_name.eq_ignore_ascii_case("Monitor");
+    let unsupported_monitor_source = monitor
+        && payload["tool_input"]
+            .get("ws")
+            .is_some_and(|value| !value.is_null());
+    if monitor && !unsupported_monitor_source {
         let args = &payload["tool_input"];
-        if args.get("ws").is_some_and(|value| !value.is_null()) {
-            return Err(HookParseError::new(
-                "Monitor WebSocket mode is not supported by veil; only command mode is screened",
-            ));
-        }
         if args
             .get("command")
             .and_then(Value::as_str)
@@ -127,7 +127,11 @@ fn parse_snake_case_payload(
 
     Ok(HookInput {
         protocol,
-        tool: normalize_tool_kind(protocol, tool_name)?,
+        tool: if unsupported_monitor_source {
+            ToolKind::Unknown
+        } else {
+            normalize_tool_kind(protocol, tool_name)?
+        },
         tool_name: tool_name.to_owned(),
         cwd,
         session_id: string_field(payload, "session_id").map(str::to_owned),
@@ -288,11 +292,7 @@ fn normalize_tool_kind(protocol: HookProtocol, name: &str) -> Result<ToolKind, H
             "bash" | "monitor" => ToolKind::Bash,
             "write" | "edit" | "multiedit" | "notebookedit" => ToolKind::Write,
             _ if is_mcp_tool_name(name) => ToolKind::Mcp,
-            _ => {
-                return Err(HookParseError::new(format!(
-                    "unsupported Claude Code tool `{name}` in hook payload"
-                )));
-            }
+            _ => ToolKind::Unknown,
         },
         HookProtocol::GeminiCli => match lower.as_str() {
             "read_file" | "read_many_files" => ToolKind::Read,
@@ -349,11 +349,21 @@ mod tests {
             serde_json::json!({}),
             serde_json::json!({"command":" "}),
             serde_json::json!({"command":42}),
+        ] {
+            let payload = serde_json::json!({"cwd":"/repo","hook_event_name":"PreToolUse","tool_name":"Monitor","tool_input":args});
+            assert!(parse_hook_input(&payload.to_string()).is_err(), "{args}");
+        }
+        for args in [
             serde_json::json!({"ws":{"url":"wss://example.com"}}),
             serde_json::json!({"command":"echo ready","ws":{"url":"wss://example.com"}}),
         ] {
             let payload = serde_json::json!({"cwd":"/repo","hook_event_name":"PreToolUse","tool_name":"Monitor","tool_input":args});
-            assert!(parse_hook_input(&payload.to_string()).is_err(), "{args}");
+            assert_eq!(
+                parse_hook_input(&payload.to_string())
+                    .expect("unsupported mode is a decision")
+                    .tool,
+                ToolKind::Unknown
+            );
         }
     }
 
@@ -417,7 +427,7 @@ mod tests {
 
     #[test]
     fn a_tool_that_is_neither_built_in_nor_mcp_is_still_refused() {
-        let error = parse_hook_input(
+        let parsed = parse_hook_input(
             r#"{
               "cwd": "/repo",
               "hook_event_name": "PreToolUse",
@@ -425,9 +435,10 @@ mod tests {
               "tool_input": { "url": "https://example.com" }
             }"#,
         )
-        .expect_err("WebFetch is not a tool veil screens");
+        .expect("unsupported Claude tools reach the deliberate denial path");
 
-        assert!(error.to_string().contains("unsupported Claude Code tool"));
+        assert_eq!(parsed.tool, ToolKind::Unknown);
+        assert_eq!(parsed.tool_name, "WebFetch");
     }
 
     #[test]

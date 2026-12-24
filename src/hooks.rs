@@ -28,6 +28,7 @@ const MANAGED_MATCHERS: &[&str] = &[
     "Read",
     "Grep",
     "Bash",
+    "Monitor",
     MCP_MATCHER,
     "Write",
     "Edit",
@@ -46,6 +47,7 @@ const DCG_COMMAND_STEMS: &[&str] = &[
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ManagedHooksInspection {
     pub matchers: Vec<ManagedMatcherInspection>,
+    pub matcher_findings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -272,7 +274,12 @@ impl GuardPosture {
             match (&self.settings_error, &self.veil) {
                 (Some(error), _) => blockers.push(error.clone()),
                 (None, Some(veil)) if !veil.is_healthy() => {
-                    blockers.push("veil Read/Grep/Bash hooks are missing or invalid".to_owned());
+                    if veil.matcher_findings.is_empty() {
+                        blockers
+                            .push("veil Read/Grep/Bash hooks are missing or invalid".to_owned());
+                    } else {
+                        blockers.extend(veil.matcher_findings.iter().cloned());
+                    }
                 }
                 _ => {}
             }
@@ -318,7 +325,7 @@ impl GuardPosture {
             ),
             (Harness::ClaudeCode, _, None) => (
                 "unhealthy",
-                "veil Read/Grep/Bash PreToolUse hooks are missing or invalid in Claude settings"
+                "veil PreToolUse hooks are missing, invalid, or wired to unsupported/unverified matchers in Claude settings"
                     .to_owned(),
             ),
             (harness, _, _) => (
@@ -377,7 +384,14 @@ fn inspect_veil_entries(entries: &[Value]) -> ManagedHooksInspection {
         })
         .collect();
 
-    ManagedHooksInspection { matchers }
+    let matcher_findings = entries.iter().filter(|entry| managed_hook_command(entry).is_some())
+        .filter(|entry| !supported_matcher(entry))
+        .map(|entry| format!("veil matcher `{}` includes unsupported tools or a pattern whose coverage is unverified", entry.get("matcher").and_then(Value::as_str).unwrap_or("<all tools>")))
+        .collect();
+    ManagedHooksInspection {
+        matchers,
+        matcher_findings,
+    }
 }
 
 fn inspect_dcg_entries(entries: &[Value]) -> DcgHookInspection {
@@ -403,10 +417,12 @@ impl ManagedHooksInspection {
     /// Every hook veil requires is installed and resolves. The MCP hook is not
     /// required (see [`MANAGED_MATCHERS`]): it has its own check.
     pub(crate) fn is_healthy(&self) -> bool {
-        self.matchers
-            .iter()
-            .filter(|matcher| REQUIRED_MATCHERS.contains(&matcher.matcher))
-            .all(|matcher| matches!(matcher.status, ManagedHookStatus::Installed { .. }))
+        self.matcher_findings.is_empty()
+            && self
+                .matchers
+                .iter()
+                .filter(|matcher| REQUIRED_MATCHERS.contains(&matcher.matcher))
+                .all(|matcher| matches!(matcher.status, ManagedHookStatus::Installed { .. }))
     }
 
     /// The hook for MCP tool calls.
@@ -473,6 +489,14 @@ fn install_into_path_with_command(path: &Path, command: &str) -> io::Result<()> 
     let mut settings = load_settings(path)?;
     let entries = pre_tool_use_entries(&mut settings);
 
+    // Never attach veil to an unsupported tool merely because an existing
+    // entry also covers Bash. Preserve other hooks and their matcher verbatim.
+    for entry in entries.iter_mut().filter(|entry| !supported_matcher(entry)) {
+        if let Some(hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+            hooks.retain(|hook| !is_managed_veil_hook(hook));
+        }
+    }
+
     for matcher in MANAGED_MATCHERS {
         install_matcher_hook(entries, matcher, command);
     }
@@ -502,7 +526,7 @@ fn uninstall_from_path(path: &Path) -> io::Result<()> {
 fn install_matcher_hook(entries: &mut Vec<Value>, matcher: &str, command: &str) {
     if let Some(entry) = entries
         .iter_mut()
-        .find(|entry| matcher_matches(entry, matcher))
+        .find(|entry| supported_matcher(entry) && matcher_matches(entry, matcher))
     {
         let hooks = entry_hooks(entry);
         let mut updated_managed_hook = false;
@@ -547,8 +571,22 @@ fn matcher_matches(entry: &Value, matcher: &str) -> bool {
 /// and working.
 fn matcher_covers_tool(entry_matcher: &str, tool: &str) -> bool {
     entry_matcher
-        .split('|')
+        .split(['|', ','])
         .any(|alternative| alternative.trim() == tool)
+}
+
+/// Only known exact alternatives and the standard MCP matcher have proven
+/// coverage here. Arbitrary JavaScript regexes are not enumerated or guessed.
+fn supported_matcher(entry: &Value) -> bool {
+    entry
+        .get("matcher")
+        .and_then(Value::as_str)
+        .is_some_and(|matcher| {
+            !matcher.is_empty()
+                && matcher
+                    .split(['|', ','])
+                    .all(|alternative| MANAGED_MATCHERS.contains(&alternative.trim()))
+        })
 }
 
 fn entry_hooks(entry: &mut Value) -> &mut Vec<Value> {
@@ -887,8 +925,8 @@ mod tests {
             .expect("PreToolUse should be an array");
         assert_eq!(
             entries.len(),
-            8,
-            "Read, Grep, Bash, the MCP tools and the four tools that write files"
+            9,
+            "Read, Grep, Bash, Monitor, the MCP tools and the four tools that write files"
         );
         for tool in WRITE_MATCHERS {
             assert!(MANAGED_MATCHERS.contains(tool), "{tool}");
@@ -910,6 +948,22 @@ mod tests {
             entries.iter().any(|entry| entry["matcher"] == "mcp__.*"),
             "the MCP matcher is the regular expression `mcp__.*`"
         );
+    }
+
+    #[test]
+    fn matcher_support_is_a_deliberate_subset_of_harness_regex_syntax() {
+        for matcher in ["Read|Grep|Bash|Monitor", "Read, Grep, Bash", "mcp__.*"] {
+            assert!(supported_matcher(&json!({"matcher": matcher})), "{matcher}");
+        }
+        for entry in [
+            json!({}),
+            json!({"matcher":null}),
+            json!({"matcher":"*"}),
+            json!({"matcher":"^Bash$"}),
+            json!({"matcher":"Bash|PowerShell"}),
+        ] {
+            assert!(!supported_matcher(&entry), "{entry}");
+        }
     }
 
     #[test]
@@ -962,7 +1016,7 @@ mod tests {
         let entries = settings["hooks"]["PreToolUse"]
             .as_array()
             .expect("PreToolUse should remain an array");
-        assert_eq!(entries.len(), 9, "the unrelated Custom entry is kept");
+        assert_eq!(entries.len(), 10, "the unrelated Custom entry is kept");
         assert!(entries.iter().any(|entry| matcher_matches(entry, "Custom")));
     }
 
@@ -997,8 +1051,8 @@ mod tests {
         let settings = read_settings(&path);
         assert_eq!(
             settings["hooks"]["PreToolUse"].as_array().map(Vec::len),
-            Some(8),
-            "install reuses the combined entry instead of adding a second"
+            Some(10),
+            "install keeps the old entry and installs supported-only matchers including Monitor"
         );
     }
 
@@ -1030,7 +1084,7 @@ mod tests {
             .as_array()
             .expect("PreToolUse should remain an array");
 
-        assert_eq!(entries.len(), 8);
+        assert_eq!(entries.len(), 9);
         for matcher in MANAGED_MATCHERS {
             let entry = entries
                 .iter()

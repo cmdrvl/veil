@@ -342,6 +342,23 @@ Warnings still go to stderr, and the audit log still records `decision: "allow"`
 for a call veil let through. If you saw fewer permission prompts with an earlier
 veil, you may see more of them now. `veil --schema` describes what is printed.
 
+Unsupported Claude tool names (including `PowerShell`) and Monitor WebSocket
+sources receive a deliberate deny, with `reason_class: unsupported_tool` in the
+audit log when logging is enabled. The audit path is a `<tool-call>` marker
+(hashed when replay inputs are disabled), not a file read. Malformed payloads
+still exit 2. Other harnesses retain parser errors for unknown tool names.
+PowerShell uses a different language and is not screened as Bash.
+
+`veil install` moves veil off matchers containing unsupported names, catch-all
+matchers, and arbitrary regexes whose coverage it cannot verify, and installs
+supported matchers including `Monitor`. It preserves other hooks, such as dcg,
+and their matchers. Doctor reports unsupported or unverified veil matchers as
+unhealthy. Known exact tool lists (separated by `|` or `,`) and the standard
+`mcp__.*` matcher are supported; this is not exhaustive regex analysis. Monitor
+coverage is command mode only; neither WebSocket frames nor later command
+output is screened. See the current [Claude tool reference](https://code.claude.com/docs/en/tools-reference)
+and [hook matcher reference](https://code.claude.com/docs/en/hooks#matcher-patterns).
+
 veil exits 2, which blocks the call, when it cannot answer: a payload or a config
 file it cannot read, a crash, or a check that takes too long. A harness may let a
 call through when its hook dies or is slow, so the `veil` it starts runs a second

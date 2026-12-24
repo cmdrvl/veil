@@ -512,10 +512,9 @@ fn a_tool_that_is_neither_built_in_nor_an_mcp_tool_is_still_refused() {
 
     let output = run(&repo, "WebFetch", &json!({ "url": "https://example.com" }));
 
-    assert!(!output.status.success(), "{output:?}");
+    let reason = common::claude_denial(&output).expect("unsupported tool must be denied");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("unsupported Claude Code tool"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        reason.contains("unsupported_tool") && reason.contains("WebFetch"),
+        "{reason}"
     );
 }

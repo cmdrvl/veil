@@ -127,6 +127,92 @@ fn doctor_json(home: &Path) -> (Option<i32>, Value) {
     (output.status.code(), value)
 }
 
+#[test]
+fn doctor_reports_unsupported_matchers_and_install_preserves_other_hooks() {
+    for matcher in [
+        "Bash|PowerShell|Monitor",
+        "Bash, PowerShell, Monitor",
+        "*",
+        "",
+        "^Bash$",
+        "Bash.*",
+        "WebFetch|mcp__.*",
+    ] {
+        let home = unique_home("unsupported-matcher");
+        install_healthy_guard_hooks(&home);
+        let path = home.join(".claude/settings.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let original = &mut settings["hooks"]["PreToolUse"][2];
+        original["matcher"] = Value::String(matcher.to_owned());
+        let other_hook = original["hooks"][1].clone();
+        fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+
+        let (status, report) = doctor_json(&home);
+        assert_eq!(status, Some(1), "{matcher}: {report}");
+        assert!(
+            check(&report, "hooks")["detail"]
+                .as_str()
+                .unwrap()
+                .contains("unsupported tools or a pattern whose coverage is unverified"),
+            "{report}"
+        );
+        assert!(
+            check(&report, "hooks")["detail"]
+                .as_str()
+                .unwrap()
+                .contains(matcher)
+        );
+
+        let output = veil_command(&home)
+            .arg("install")
+            .output()
+            .expect("install");
+        assert!(output.status.success(), "{output:?}");
+        let repaired: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let entries = repaired["hooks"]["PreToolUse"].as_array().unwrap();
+        let old_entry = entries
+            .iter()
+            .find(|entry| entry["matcher"] == matcher)
+            .expect("other hook's matcher preserved");
+        assert_eq!(old_entry["hooks"], serde_json::json!([other_hook]));
+        assert!(entries.iter().any(|entry| entry["matcher"] == "Monitor"));
+        let (status, report) = doctor_json(&home);
+        assert_eq!(status, Some(0), "{matcher}: {report}");
+        assert_eq!(check(&report, "hooks")["status"], "ok");
+
+        let before = fs::read(&path).unwrap();
+        assert!(
+            veil_command(&home)
+                .arg("install")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before, "idempotent repair");
+    }
+}
+
+#[test]
+fn supported_monitor_and_comma_matchers_are_healthy() {
+    let home = unique_home("supported-monitor");
+    install_healthy_guard_hooks(&home);
+    assert!(
+        veil_command(&home)
+            .arg("install")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let path = home.join(".claude/settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    settings["hooks"]["PreToolUse"][2]["matcher"] = serde_json::json!("Bash, Monitor");
+    fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let (status, report) = doctor_json(&home);
+    assert_eq!(status, Some(0), "{report}");
+}
+
 fn check<'a>(report: &'a Value, name: &str) -> &'a Value {
     let found = report["checks"]
         .as_array()
@@ -165,6 +251,7 @@ fn veil_install_adds_the_mcp_hook_and_doctor_then_passes() {
             "Read",
             "Grep",
             "Bash",
+            "Monitor",
             "mcp__.*",
             "Write",
             "Edit",

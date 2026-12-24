@@ -255,13 +255,24 @@ for index, vector in enumerate(matrix["vectors"], start=1):
     if expected["decision"] == "not_routed":
         if routed:
             problems.append(f"`veil install` routes {tool_name} to veil, the matrix says it does not")
-        if result.returncode == 2 and "unsupported Claude Code tool" in result.stderr:
+        try:
+            reply = json.loads(result.stdout)
+            reason = reply["hookSpecificOutput"]["permissionDecisionReason"]
+            typed_deny = reply == {"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }} and isinstance(reason, str) and "unsupported_tool" in reason and tool_name in reason
+        except (ValueError, KeyError, TypeError):
+            typed_deny = False
+        if result.returncode == 0 and typed_deny:
             got = "not_routed"
-            reason = result.stderr.strip()
+            if not any(r.get("decision") == "deny" and r.get("reason_class") == "unsupported_tool" for r in mine):
+                problems.append("unsupported denial has no audit record")
         else:
             got = f"exit {result.returncode}"
             problems.append(
-                f"expected veil to refuse an unsupported tool (exit 2), got exit {result.returncode}: {result.stderr.strip()[:160]}"
+                f"expected an audited unsupported_tool deny, got exit {result.returncode}: {result.stdout.strip()[:160]} {result.stderr.strip()[:160]}"
             )
     else:
         if not routed:

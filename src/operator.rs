@@ -1429,7 +1429,7 @@ fn healthy_hook_detail(path: &Path, inspection: &hooks::ManagedHooksInspection) 
     executables.sort();
     executables.dedup();
 
-    if executables.len() == 1 {
+    let detail = if executables.len() == 1 {
         format!(
             "managed Read/Grep/Bash hooks are installed in {} and resolve to {}",
             path.display(),
@@ -1439,6 +1439,21 @@ fn healthy_hook_detail(path: &Path, inspection: &hooks::ManagedHooksInspection) 
         format!(
             "managed Read/Grep/Bash hooks are installed in {} and all configured commands resolve to executables",
             path.display()
+        )
+    };
+    let monitor = inspection
+        .matchers
+        .iter()
+        .find(|matcher| matcher.matcher == "Monitor");
+    if monitor
+        .is_some_and(|matcher| matches!(matcher.status, hooks::ManagedHookStatus::Installed { .. }))
+    {
+        format!(
+            "{detail}; Monitor hook installed for command mode only (WebSocket mode unsupported)"
+        )
+    } else {
+        format!(
+            "{detail}; no explicit Monitor hook installed (run `veil install`); newer Claude Bash matchers may cover Monitor commands"
         )
     }
 }
@@ -1496,10 +1511,14 @@ fn actionable_hook_detail(path: &Path, inspection: &hooks::ManagedHooksInspectio
         ));
     }
 
+    parts.extend(inspection.matcher_findings.iter().cloned());
     parts.join(". ")
 }
 
 fn actionable_hook_remediation(inspection: &hooks::ManagedHooksInspection) -> String {
+    if !inspection.matcher_findings.is_empty() {
+        return "run `veil install` to move veil onto supported-only matchers while preserving other hooks; review any custom matcher before restoring it".to_owned();
+    }
     let has_missing = inspection
         .matchers
         .iter()
@@ -1615,6 +1634,8 @@ fn render_robot_docs_guide() -> String {
         "Hook mode:",
         "- Bare `veil` expects a Claude/Gemini/Copilot hook payload on stdin.",
         "- A call veil does not block gets no decision: for Claude Code and Copilot it prints nothing and exits 0, so the harness's own permissions apply; Gemini CLI and Grok get their `allow` reply, which neither reads as approval.",
+        "- Claude Code Monitor command mode uses the Bash path checks before startup; later stdout events are not screened. Monitor WebSocket mode and unsupported Claude tool names (including PowerShell) receive a deliberate deny with audit reason_class `unsupported_tool` when audit logging is enabled. Malformed payloads still exit 2. Other harnesses retain parser errors for unknown tool names.",
+        "- `veil install` adds a Monitor hook and moves veil off unsupported or unverified matchers, preserving other hooks (including dcg). Doctor reports those matchers as unhealthy; arbitrary regex coverage is unverified. Explicit supported tool lists and the standard MCP matcher are accepted. Monitor support covers command mode only.",
         "- Do not run bare `veil` as a discovery command; use `veil --help` or the robot surfaces above.",
         "",
         "Guard preflight:",

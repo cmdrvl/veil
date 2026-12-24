@@ -136,16 +136,46 @@ fn monitor_commands_have_the_same_path_guards_as_bash() {
 #[test]
 fn monitor_cannot_treat_an_unsupported_source_as_an_empty_command() {
     let root = fixture("monitor-input");
+    for input in [json!({}), json!({"command":""}), json!({"command":false})] {
+        let output = hook(&root, &claude(&root, "Monitor", input));
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!output.stderr.is_empty());
+    }
     for input in [
-        json!({}),
-        json!({"command":""}),
-        json!({"command":false}),
         json!({"ws":{"url":"wss://example.com"}}),
         json!({"command":"echo ready","ws":{"url":"wss://example.com"}}),
     ] {
         let output = hook(&root, &claude(&root, "Monitor", input));
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert!(!output.stderr.is_empty());
+        assert!(
+            common::claude_denial(&output)
+                .expect("typed denial")
+                .contains("WebSocket mode is not supported")
+        );
+    }
+}
+
+#[test]
+fn unsupported_claude_tools_are_denied_deliberately_and_audited() {
+    let root = fixture("unsupported-tool");
+    for tool in ["PowerShell", "WebFetch", "FutureTool"] {
+        let output = hook(&root, &claude(&root, tool, json!({"command":"echo ready"})));
+        let reason = common::claude_denial(&output).expect("unsupported tool is denied");
+        assert!(
+            reason.contains("unsupported_tool") && reason.contains(tool),
+            "{reason}"
+        );
+    }
+    let audit = fs::read_to_string(root.join(".cmdrvl/logs/veil/audit.jsonl")).expect("audit");
+    let records: Vec<Value> = audit
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 3);
+    for (record, tool) in records.iter().zip(["PowerShell", "WebFetch", "FutureTool"]) {
+        assert_eq!(record["tool"], tool);
+        assert_eq!(record["decision"], "deny");
+        assert_eq!(record["reason_class"], "unsupported_tool");
+        assert_eq!(record["would_deny"], true);
     }
 }
 

@@ -2703,7 +2703,21 @@ fn every_vector_is_decided_as_the_matrix_says() {
                 }
             }
             Hook::NotRouted { .. } => match outcome {
-                Outcome::Refused(stderr) if stderr.contains("unsupported Claude Code tool") => {}
+                Outcome::Denied(reason)
+                    if reason.contains("unsupported_tool")
+                        && reason.contains(tool_name(vector)) =>
+                {
+                    if !records.iter().any(|record| {
+                        record["session_id"] == vector.id
+                            && record["decision"] == "deny"
+                            && record["reason_class"] == "unsupported_tool"
+                    }) {
+                        mismatches.push(format!(
+                            "{}: unsupported denial has no audit record",
+                            vector.id
+                        ));
+                    }
+                }
                 other => mismatches.push(format!(
                     "{}: expected veil to refuse an unsupported tool, was {other}",
                     vector.id

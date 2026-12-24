@@ -125,6 +125,7 @@ enum ReasonClass {
     McpArgument,
     ScriptTooLarge,
     RedirectWrite,
+    UnsupportedTool,
 }
 
 impl ReasonClass {
@@ -136,6 +137,7 @@ impl ReasonClass {
             Self::McpArgument => "mcp_argument",
             Self::ScriptTooLarge => "script_too_large_to_inspect",
             Self::RedirectWrite => "redirect_write",
+            Self::UnsupportedTool => "unsupported_tool",
         }
     }
 }
@@ -299,7 +301,9 @@ fn execute_hook_mode(
     }
     let (config, ignored) = load(&hook_input.cwd)?;
     let registry = PackRegistry::with_built_ins();
-    let mut outcomes = if hook_input.tool == ToolKind::Mcp {
+    let mut outcomes = if hook_input.tool == ToolKind::Unknown {
+        vec![unsupported_tool_outcome(hook_input)]
+    } else if hook_input.tool == ToolKind::Mcp {
         if config.mcp.screens(&hook_input.tool_name) {
             evaluate_mcp(hook_input, &config, &registry)
         } else {
@@ -411,7 +415,9 @@ pub(crate) fn evaluate_for_replay(
     config: &config::Config,
     registry: &PackRegistry,
 ) -> Vec<ReplayDecision> {
-    let outcomes = if hook_input.tool == ToolKind::Mcp {
+    let outcomes = if hook_input.tool == ToolKind::Unknown {
+        vec![unsupported_tool_outcome(hook_input)]
+    } else if hook_input.tool == ToolKind::Mcp {
         if config.mcp.screens(&hook_input.tool_name) {
             evaluate_mcp(hook_input, config, registry)
         } else {
@@ -446,6 +452,37 @@ fn extract_commands(hook_input: &HookInput) -> Vec<CommandExtraction> {
         // an MCP call has no commands: `evaluate_mcp` judges its arguments. A
         // write reads nothing: `guard_write` judges where it writes.
         ToolKind::Mcp | ToolKind::Write | ToolKind::Unknown => Vec::new(),
+    }
+}
+
+/// A well-formed call outside the supported tool set is a deliberate refusal,
+/// independent of path policy. The audit path is a call marker, not a claim
+/// that any file was read or classified as protected.
+fn unsupported_tool_outcome(hook_input: &HookInput) -> CandidateOutcome {
+    let reason = if hook_input.tool_name.eq_ignore_ascii_case("Monitor") {
+        "unsupported_tool: Monitor WebSocket mode is not supported; veil screens only command mode"
+            .to_owned()
+    } else {
+        format!(
+            "unsupported_tool: veil does not screen Claude Code tool `{}`",
+            hook_input.tool_name
+        )
+    };
+    CandidateOutcome {
+        path: PathBuf::from("<tool-call>"),
+        decision: Decision {
+            action: DecisionAction::Deny,
+            label: InformationLabel::Public,
+            clearance: types::Clearance::Public,
+            reason: Some(reason),
+            severity: None,
+            confidence: None,
+            remediation: Some("Run `veil doctor` to check hook matchers. Unsupported tools need operator review; veil does not infer that they are safe.".to_owned()),
+        },
+        sensitivity: None,
+        origin: Origin::Top,
+        reason_class: ReasonClass::UnsupportedTool,
+        egress: false,
     }
 }
 
@@ -1200,7 +1237,7 @@ fn audit_tool_name(hook_input: &HookInput) -> String {
         }
         ToolKind::Bash => "Bash".to_owned(),
         ToolKind::Mcp | ToolKind::Write => hook_input.tool_name.clone(),
-        ToolKind::Unknown => "Unknown".to_owned(),
+        ToolKind::Unknown => hook_input.tool_name.clone(),
     }
 }
 
