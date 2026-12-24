@@ -52,10 +52,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
             archive_suffix: darwin-arm64
-          - runner: macos-15
+          - runner: macos-15-intel
             target: x86_64-apple-darwin
             archive_suffix: darwin-x86_64
           - runner: ubuntu-24.04-arm
@@ -143,7 +143,7 @@ jobs:
   homebrew:
     name: Update Homebrew tap
     needs: release
-    runs-on: macos-14
+    runs-on: macos-15
     permissions:
       contents: read
     env:
