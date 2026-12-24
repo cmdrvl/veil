@@ -1,7 +1,7 @@
 {
   "schema_version": "operator.v1",
   "name": "veil",
-  "tool_version": "0.4.2",
+  "tool_version": "0.4.3",
   "contract_version": "1.0.0",
   "description": "Data exfiltration guard for AI coding agents. Bare `veil` is hook mode: it reads one Claude Code, Gemini CLI, Grok or GitHub Copilot pre-tool hook payload on stdin and prints that protocol's deny decision, or nothing when it does not block a Claude Code or Copilot call (see `hook_mode.stdout`). Subcommands include read-only discovery, diagnostics, Seatbelt sandbox launch, and brokered metadata processing, plus `install`/`uninstall` for the managed Claude hook entries.",
   "repository": "https://github.com/cmdrvl/veil",
