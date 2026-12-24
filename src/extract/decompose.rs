@@ -450,7 +450,7 @@ fn script_body(
             // Once a nested call exhausts the shared budget, later bodies can
             // add nothing. Keep the commands already found and the opaque tail
             // decompose_in adds, without scanning every remaining body again.
-            if run.truncated {
+            if run.truncated && run.segments >= MAX_SEGMENTS {
                 break;
             }
         }
@@ -2429,6 +2429,22 @@ mod tests {
                 .count()
                 <= MAX_SEGMENTS
         );
+    }
+
+    #[test]
+    fn a_depth_truncation_does_not_skip_a_later_substitution() {
+        let nested = format!(
+            "{}echo x{}",
+            "$(".repeat(MAX_DEPTH + 2),
+            ")".repeat(MAX_DEPTH + 2)
+        );
+        let commands = decompose(&format!("echo {nested} $(cat protected/later.csv)"));
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.argv == ["cat", "protected/later.csv"])
+        );
+        assert!(commands.last().expect("opaque depth tail").is_opaque());
     }
 
     /// `count` segments that each carry a nested one (30 x 2 = 60 of the 64
