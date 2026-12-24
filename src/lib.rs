@@ -1195,6 +1195,9 @@ fn audit_tool_name(hook_input: &HookInput) -> String {
     match hook_input.tool {
         ToolKind::Read => "Read".to_owned(),
         ToolKind::Grep => "Grep".to_owned(),
+        ToolKind::Bash if hook_input.tool_name.eq_ignore_ascii_case("Monitor") => {
+            hook_input.tool_name.clone()
+        }
         ToolKind::Bash => "Bash".to_owned(),
         ToolKind::Mcp | ToolKind::Write => hook_input.tool_name.clone(),
         ToolKind::Unknown => "Unknown".to_owned(),

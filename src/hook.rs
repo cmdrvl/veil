@@ -107,6 +107,24 @@ fn parse_snake_case_payload(
     let cwd = required_path(payload, "cwd")?;
     let raw_args = required_json(payload, "tool_input")?;
 
+    if protocol == HookProtocol::ClaudeCode && tool_name.eq_ignore_ascii_case("Monitor") {
+        let args = &payload["tool_input"];
+        if args.get("ws").is_some_and(|value| !value.is_null()) {
+            return Err(HookParseError::new(
+                "Monitor WebSocket mode is not supported by veil; only command mode is screened",
+            ));
+        }
+        if args
+            .get("command")
+            .and_then(Value::as_str)
+            .is_none_or(|command| command.trim().is_empty())
+        {
+            return Err(HookParseError::new(
+                "Monitor command must be a non-empty shell string",
+            ));
+        }
+    }
+
     Ok(HookInput {
         protocol,
         tool: normalize_tool_kind(protocol, tool_name)?,
@@ -267,7 +285,7 @@ fn normalize_tool_kind(protocol: HookProtocol, name: &str) -> Result<ToolKind, H
         HookProtocol::ClaudeCode => match lower.as_str() {
             "read" => ToolKind::Read,
             "grep" => ToolKind::Grep,
-            "bash" => ToolKind::Bash,
+            "bash" | "monitor" => ToolKind::Bash,
             "write" | "edit" | "multiedit" | "notebookedit" => ToolKind::Write,
             _ if is_mcp_tool_name(name) => ToolKind::Mcp,
             _ => {
@@ -321,6 +339,23 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn monitor_commands_use_bash_checks_and_keep_the_original_name() {
+        let parsed = parse_hook_input(r#"{"cwd":"/repo","hook_event_name":"PreToolUse","tool_name":"Monitor","tool_input":{"command":"echo ready","description":"test","timeout_ms":1000}}"#).expect("Monitor command");
+        assert_eq!(parsed.tool, ToolKind::Bash);
+        assert_eq!(parsed.tool_name, "Monitor");
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({"command":" "}),
+            serde_json::json!({"command":42}),
+            serde_json::json!({"ws":{"url":"wss://example.com"}}),
+            serde_json::json!({"command":"echo ready","ws":{"url":"wss://example.com"}}),
+        ] {
+            let payload = serde_json::json!({"cwd":"/repo","hook_event_name":"PreToolUse","tool_name":"Monitor","tool_input":args});
+            assert!(parse_hook_input(&payload.to_string()).is_err(), "{args}");
+        }
+    }
 
     #[test]
     fn parses_claude_code_pre_tool_payload() {

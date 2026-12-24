@@ -93,6 +93,63 @@ fn an_ordinary_claude_code_call_gets_no_output() {
 }
 
 #[test]
+fn monitor_commands_have_the_same_path_guards_as_bash() {
+    let root = fixture("monitor");
+    for command in ["echo ready", "cat notes.md"] {
+        assert_prints_nothing(
+            &hook(
+                &root,
+                &claude(
+                    &root,
+                    "Monitor",
+                    json!({"command":command,"description":"controlled test","timeout_ms":1000}),
+                ),
+            ),
+            command,
+        );
+    }
+    for command in [
+        "cat protected/secret.txt",
+        "echo ready; cat protected/secret.txt",
+        "echo x > .veil.toml",
+        "cat $UNKNOWN_FILE",
+    ] {
+        let bash = hook(&root, &claude(&root, "Bash", json!({"command":command})));
+        let monitor = hook(&root, &claude(&root, "Monitor", json!({"command":command})));
+        assert!(common::claude_denial(&bash).is_some(), "Bash: {command}");
+        assert_eq!(
+            common::claude_denial(&monitor),
+            common::claude_denial(&bash),
+            "{command}"
+        );
+        assert!(!String::from_utf8_lossy(&monitor.stdout).contains(CANARY));
+    }
+    let audit = fs::read_to_string(root.join(".cmdrvl/logs/veil/audit.jsonl")).expect("audit log");
+    assert!(
+        audit
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .any(|record| record["tool"] == "Monitor" && record["decision"] == "deny")
+    );
+}
+
+#[test]
+fn monitor_cannot_treat_an_unsupported_source_as_an_empty_command() {
+    let root = fixture("monitor-input");
+    for input in [
+        json!({}),
+        json!({"command":""}),
+        json!({"command":false}),
+        json!({"ws":{"url":"wss://example.com"}}),
+        json!({"command":"echo ready","ws":{"url":"wss://example.com"}}),
+    ] {
+        let output = hook(&root, &claude(&root, "Monitor", input));
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
 fn an_ordinary_copilot_call_gets_no_output() {
     let root = fixture("copilot");
     for (tool, input) in [

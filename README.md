@@ -311,6 +311,7 @@ veil hooks into Claude Code's `PreToolUse` event for multiple tool types:
 | `Read` | Direct file reads into context |
 | `Grep` | Content-mode grep exposing file contents, including a search of a directory that holds protected paths |
 | `Bash` | Common shell-reader patterns that would expose file contents directly, including `grep`, `rg`, `ag`, `ack` and `ugrep` content searches, in every command the line would run (see below) |
+| `Monitor` (command mode) | The same shell-command checks as Bash, before the background command starts. Veil does not inspect later stdout events. WebSocket sources are unsupported and refused; a WebSocket connection does not itself read local files. |
 | `mcp__.*` | Paths handed to an MCP tool in its arguments, such as a send-mail attachment or an upload path (see MCP Tools below) |
 | `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | Two things: a write to veil's derived registry or its key (see [Derived Outputs](#derived-outputs)), and to its [config files](#guarding-the-config-files). For any other file veil prints nothing, which is no decision, so Claude Code's own permission rules apply |
 
