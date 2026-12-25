@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -88,7 +89,7 @@ jobs:
 
   linux-local-runner:
     name: linux-local-runner
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -109,7 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y bubblewrap time
           image="/var/lib/veil-image"
           group="/sys/fs/cgroup/veil-ci"
           sudo mkdir -p "$image/bin" "$image/work" "$image/job" "$group"
@@ -126,6 +127,15 @@ jobs:
           sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE="$image" VEIL_TEST_CGROUP="$group" VEIL_TEST_PRIVATE="$RUNNER_TEMP/private.txt" "$(cat "$RUNNER_TEMP/test-bin")" --ignored --test-threads=1
           sudo install -m 0555 target/debug/veil-runner /var/lib/veil-client
           sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE="$image" VEIL_TEST_CGROUP="$group" VEIL_TEST_CLIENT=/var/lib/veil-client "$(cat "$RUNNER_TEMP/protocol-bin")" --ignored --test-threads=1
+
+      - name: Measure native replay and the separate detector baseline
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo bench --locked --features local-runner --bench local_execution --no-run --message-format=json | jq -r 'select(.target.name=="local_execution" and .executable!=null) | .executable' > "$RUNNER_TEMP/bench-bin"
+          sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE=/var/lib/veil-image VEIL_TEST_CGROUP=/sys/fs/cgroup/veil-ci /usr/bin/time -f 'peak_rss_kib=%M' "$(cat "$RUNNER_TEMP/bench-bin")" runner
+          cargo bench --locked --bench boundary_detectors_latency
 
   linux-landlock-sandbox:
     name: linux-landlock-sandbox

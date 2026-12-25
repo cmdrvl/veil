@@ -65,6 +65,8 @@ fn a_scanner_error_withholds_both_channels() {
     let output = super::linux::Output {
         stdout: b"public prefix".to_vec(),
         stderr: vec![b'x'; crate::broker_output::MAX_BROKER_OUTPUT_BYTES + 1],
+        spawn: Duration::ZERO,
+        capture: Duration::ZERO,
     };
     assert_eq!(
         screened(&BrokerOutputScanner::new(), output).unwrap_err(),
@@ -123,6 +125,19 @@ struct Host {
     scanner: BrokerOutputScanner,
     audit: Mutex<File>,
     stopped: AtomicBool,
+}
+
+#[derive(Default)]
+#[doc(hidden)]
+pub struct Times {
+    pub staging: Duration,
+    pub authorization: Duration,
+    pub spawn: Duration,
+    pub capture: Duration,
+    pub scan: Duration,
+    pub audit: Duration,
+    pub receive: Duration,
+    pub total: Duration,
 }
 
 impl Host {
@@ -233,7 +248,9 @@ impl Host {
         script: &str,
         input: Option<&str>,
         start: Instant,
+        timings: &mut Times,
     ) -> Result<(), Error> {
+        let authorized = Instant::now();
         let (pin, bytes) = {
             let mut state = self.state()?;
             (
@@ -241,6 +258,7 @@ impl Host {
                 state.input(&self.authority, input, now()?)?,
             )
         };
+        timings.authorization = authorized.elapsed();
         let output = self.backend.execute(
             &self.lease,
             pin.bytes(),
@@ -248,8 +266,15 @@ impl Host {
             &self.stopped,
             Some(socket),
         )?;
-        let result = screened(&self.scanner, output)?;
+        timings.spawn = output.spawn;
+        timings.capture = output.capture;
+        let scan = Instant::now();
+        let result = screened(&self.scanner, output);
+        timings.scan = scan.elapsed();
+        let result = result?;
+        let audit = Instant::now();
         self.audit("screened", start)?;
+        timings.audit = audit.elapsed();
         let state = self.state()?;
         state.release(&self.authority, &pin)?;
         if state.input(&self.authority, input, now()?)? != bytes {
@@ -269,7 +294,13 @@ impl Host {
             let message: Request = read_frame(&mut socket)?;
             message.check_role(role)?;
             if let Request::RunV1 { script, input } = message {
-                return self.run(&mut socket, &script, input.as_deref(), start);
+                return self.run(
+                    &mut socket,
+                    &script,
+                    input.as_deref(),
+                    start,
+                    &mut Times::default(),
+                );
             }
             let response = self.control(message)?;
             self.audit("control", start)?;
@@ -343,11 +374,11 @@ fn config(path: &Path) -> Result<(PathBuf, blake3::Hash, Config), Error> {
     Ok((path.to_owned(), blake3::hash(&bytes), config))
 }
 
-fn start(
+fn open_host(
     (policy, policy_digest, config): (PathBuf, blake3::Hash, Config),
     backend: Arc<Backend>,
     supervisor: &Supervisor,
-) -> Result<(Host, Intake), Error> {
+) -> Result<Host, Error> {
     let channels = Channels {
         operator: config.operator,
         recipient: config.recipient,
@@ -368,7 +399,7 @@ fn start(
         .mode(0o600)
         .open(config.directory.join("audit.jsonl"))
         .map_err(|_| Error::Unavailable)?;
-    let host = Host {
+    Ok(Host {
         session: Mutex::new(Session::new(authority.clone())?),
         lease,
         policy,
@@ -381,10 +412,125 @@ fn start(
         scanner: BrokerOutputScanner::new(),
         audit: Mutex::new(audit),
         stopped: AtomicBool::new(false),
-    };
+    })
+}
+
+fn start(host: Host) -> Result<(Host, Intake), Error> {
     let operator = listener(&host.config.directory.join("operator.sock"))?;
     let recipient = listener(&host.config.directory.join("recipient.sock"))?;
     Ok((host, Intake::start(operator, recipient)?))
+}
+
+/// Benchmark the same policy, worker, screening, audit and framed delivery as
+/// the listener. Only the initial connection uses a local socket pair.
+#[doc(hidden)]
+pub struct Benchmark {
+    host: Host,
+    grant: String,
+}
+
+impl Benchmark {
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let cfg = config(path)?;
+        let item = &cfg.2;
+        let backend = Backend::open(
+            &item.image,
+            &item.cgroup,
+            &digest(&item.bwrap)?,
+            &digest(&item.runtime)?,
+        )?;
+        let host = open_host(cfg, Arc::new(backend), &Supervisor::default())?;
+        Ok(Self {
+            host,
+            grant: String::new(),
+        })
+    }
+
+    pub fn grant(&mut self) -> Result<(), Error> {
+        let Response::Granted { grant } = self.host.control(Request::Grant {
+            snapshot: "rows".to_owned(),
+            expires_unix: now()? + 3600,
+        })?
+        else {
+            return Err(Error::Failed);
+        };
+        self.grant = grant;
+        Ok(())
+    }
+
+    pub fn load(&self, name: &str) -> Result<String, Error> {
+        let Response::Staged { script } = self.host.control(Request::Load {
+            snapshot: name.to_owned(),
+        })?
+        else {
+            return Err(Error::Failed);
+        };
+        Ok(script)
+    }
+
+    pub fn revoke(&self, script: &str) -> Result<(), Error> {
+        self.host.control(Request::Revoke {
+            script: script.to_owned(),
+        })?;
+        Ok(())
+    }
+
+    pub fn trial(
+        &self,
+        name: &str,
+        pin: Option<&str>,
+        expected: Result<usize, Error>,
+    ) -> Result<Times, Error> {
+        let (mut client, mut server) = UnixStream::pair().map_err(|_| Error::Unavailable)?;
+        let mut times = Times::default();
+        let start = Instant::now();
+        let loaded;
+        let handle = if let Some(pin) = pin {
+            pin
+        } else {
+            loaded = self.load(name)?;
+            times.staging = start.elapsed();
+            &loaded
+        };
+        let request = Request::RunV1 {
+            script: handle.to_owned(),
+            input: Some(self.grant.clone()),
+        };
+        write_frame(&mut client, &request)?;
+        let Request::RunV1 { script, input } = read_frame(&mut server)? else {
+            return Err(Error::Invalid);
+        };
+        if let Err(error) = self
+            .host
+            .run(&mut server, &script, input.as_deref(), start, &mut times)
+        {
+            let audit = Instant::now();
+            self.host.audit(error.code(), start)?;
+            times.audit = audit.elapsed();
+            write_frame(
+                &mut server,
+                &Response::Refused {
+                    code: error.code().to_owned(),
+                },
+            )?;
+        }
+        let receive = Instant::now();
+        let response: Response = read_frame(&mut client)?;
+        let outcome = response.validate(&request);
+        times.receive = receive.elapsed();
+        times.total = start.elapsed();
+        match (expected, outcome, response) {
+            (Err(expected), Err(actual), Response::Refused { .. }) if expected == actual => {
+                Ok(times)
+            }
+            (Ok(n), Ok(()), Response::Result { stdout, stderr })
+                if stdout.len() == n && stdout.bytes().all(|b| b == b' ') && stderr.is_empty() =>
+            {
+                Ok(times)
+            }
+            _ => Err(Error::Failed),
+        }
+    }
 }
 
 pub fn serve(paths: &[std::ffi::OsString]) -> Result<(), Error> {
@@ -416,7 +562,7 @@ pub fn serve(paths: &[std::ffi::OsString]) -> Result<(), Error> {
     let supervisor = Supervisor::default();
     let mut services = Vec::new();
     for config in configs {
-        services.push(start(config, backend.clone(), &supervisor)?);
+        services.push(start(open_host(config, backend.clone(), &supervisor)?)?);
     }
     std::thread::scope(|scope| {
         let sessions = services

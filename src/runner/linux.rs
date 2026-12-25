@@ -31,6 +31,8 @@ pub struct Backend {
 pub struct Output {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    pub(super) spawn: Duration,
+    pub(super) capture: Duration,
 }
 
 fn regular_owned(path: &Path) -> Result<(), Error> {
@@ -133,6 +135,8 @@ fn failed_cleanup_quarantines_the_supervisor_even_after_success() {
     let output = Output {
         stdout: b"partial".to_vec(),
         stderr: Vec::new(),
+        spawn: Duration::ZERO,
+        capture: Duration::ZERO,
     };
     // A missing kernel control file must never be treated as an empty group.
     let result = finish_job(lease.job().unwrap(), Path::new("/dev/null"), Ok(output));
@@ -253,6 +257,7 @@ impl Backend {
         if script.len() > super::session::MAX_SCRIPT || input.len() > 21 {
             return Err(Error::Limit);
         }
+        let start = Instant::now();
         let script = sealed(script)?;
         let policy = sealed(&filter()?)?;
         let input = sealed(input)?;
@@ -272,13 +277,18 @@ impl Backend {
                 "--chdir", "/work", "--seccomp", "4", "--", "/bin/bash", "--noprofile", "--norc", "/job/main.sh"])
             .stdin(Stdio::from(input)).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|_| Error::Unavailable)?;
+        let spawn = start.elapsed();
         let result = capture(&mut child, group, cancelled, client);
         if result.is_err() {
             let _ = child.kill();
             clear(group)?;
         }
         child.wait().map_err(|_| Error::Uncontained)?;
-        result
+        result.map(|mut output| {
+            output.spawn = spawn;
+            output.capture = start.elapsed() - spawn;
+            output
+        })
     }
 }
 
@@ -315,6 +325,8 @@ fn capture(
     let mut output = Output {
         stdout: Vec::new(),
         stderr: Vec::new(),
+        spawn: Duration::ZERO,
+        capture: Duration::ZERO,
     };
     let deadline = Instant::now() + WALL;
     let mut done = [false; 2];

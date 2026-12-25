@@ -64,8 +64,194 @@ fn measure(path: &Path, variant: &str) -> (u128, u64, usize, bool, bool, bool) {
     (ns, rss, probes, opaque, read, denied)
 }
 
+#[cfg(all(feature = "local-runner", target_os = "linux", target_arch = "x86_64"))]
+mod runner {
+    use rustix::fs::inotify;
+    use serde_json::json;
+    use std::{
+        env, fs,
+        mem::MaybeUninit,
+        path::Path,
+        time::{Duration, Instant},
+    };
+    use veil::runner::{
+        Error,
+        linux::image_digest,
+        service::{Benchmark, Times},
+    };
+
+    const TRIALS: usize = 200;
+    const WARMUPS: usize = 20;
+
+    fn percentiles(rows: &[Times], field: fn(&Times) -> Duration) -> (u128, u128) {
+        let mut durations = rows
+            .iter()
+            .map(|row| field(row).as_nanos())
+            .collect::<Vec<_>>();
+        durations.sort_unstable();
+        (durations[TRIALS / 2 - 1], durations[TRIALS * 95 / 100 - 1])
+    }
+
+    fn report(name: &str, variant: &str, rows: &[Times], opens: usize) -> (u128, u128) {
+        let mut values = Vec::new();
+        for (phase, measure) in [
+            (
+                "staging",
+                (|row: &Times| row.staging) as fn(&Times) -> Duration,
+            ),
+            ("authorization", |row| row.authorization),
+            ("admission", |row| row.staging + row.authorization),
+            ("spawn", |row| row.spawn),
+            ("execution_capture", |row| row.capture),
+            ("scan", |row| row.scan),
+            ("audit", |row| row.audit),
+            ("receive", |row| row.receive),
+            ("total", |row| row.total),
+        ] {
+            let (p50, p95) = percentiles(rows, measure);
+            values.push(format!("{phase}={p50}/{p95}"));
+        }
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let peak = status
+            .lines()
+            .find(|line| line.starts_with("VmHWM:"))
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap();
+        println!(
+            "runner {name} {variant} trials={TRIALS} opens={opens} host_peak_rss_kib={peak} p50/p95_ns {}",
+            values.join(" ")
+        );
+        (
+            percentiles(rows, |r| r.staging + r.authorization).1,
+            percentiles(rows, |r| r.total).1,
+        )
+    }
+
+    fn fixture(
+        directory: &Path,
+        image: &Path,
+        group: &Path,
+    ) -> Vec<(String, usize, Option<usize>)> {
+        fs::create_dir(directory).unwrap();
+        let rows = "PRIVATE-ROWS-CANARY\n".repeat(42);
+        fs::write(directory.join("rows"), &rows).unwrap();
+        let mut scripts = serde_json::Map::new();
+        let mut cases = Vec::new();
+        for size in [4096, 262144] {
+            for output in [Some(0), Some(4096), Some(65536), None] {
+                let name = format!(
+                    "{size}-{}",
+                    output.map_or_else(|| "denied".into(), |n| n.to_string())
+                );
+                let command = match output {
+                    Some(0) => ":".to_owned(),
+                    Some(n) => format!("printf '%*s' {n} x"),
+                    None => "printf AKIAIOSFOD; printf NN7EXAMPLE >&2".to_owned(),
+                };
+                let mut script = format!(
+                    "{}read -r n; [[ $n == 42 ]] || exit 1\n{command}\n#",
+                    ":\n".repeat(300)
+                );
+                script.push_str(&"p".repeat(size - script.len()));
+                fs::write(directory.join(&name), &script).unwrap();
+                scripts.insert(name.clone(), json!({"path":name,"digest":blake3::hash(script.as_bytes()).to_hex().to_string()}));
+                cases.push((name, size, output));
+            }
+        }
+        let policy = json!({
+            "project":"bench","generation":1,"operator":1,"recipient":65534,
+            "image":image,"cgroup":group,"directory":directory,"inventory":directory,
+            "runtime":blake3::Hash::from_bytes(image_digest(image).unwrap()).to_hex().to_string(),
+            "bwrap":blake3::hash(&fs::read("/usr/bin/bwrap").unwrap()).to_hex().to_string(),
+            "scripts":scripts,"facts":{"rows":{"path":"rows","digest":blake3::hash(rows.as_bytes()).to_hex().to_string()}}
+        });
+        fs::write(directory.join("policy.json"), policy.to_string()).unwrap();
+        cases
+    }
+
+    pub fn run() {
+        let directory =
+            std::path::PathBuf::from(format!("/var/lib/veil-bench-{}", std::process::id()));
+        let image = env::var("VEIL_TEST_IMAGE").unwrap();
+        let group = env::var("VEIL_TEST_CGROUP").unwrap();
+        let cases = fixture(&directory, Path::new(&image), Path::new(&group));
+        let started = Instant::now();
+        let mut host = Benchmark::open(&directory.join("policy.json")).unwrap();
+        let startup = started.elapsed();
+        let started = Instant::now();
+        host.grant().unwrap();
+        println!(
+            "runner startup_ns={} grant_ns={} warmups={WARMUPS} trials_per_variant={TRIALS}",
+            startup.as_nanos(),
+            started.elapsed().as_nanos()
+        );
+        let mut gates = true;
+        for (name, size, expected) in cases {
+            let handle = host.load(&name).unwrap();
+            let watcher =
+                inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)
+                    .unwrap();
+            inotify::add_watch(&watcher, directory.join(&name), inotify::WatchFlags::OPEN).unwrap();
+            inotify::add_watch(&watcher, directory.join("rows"), inotify::WatchFlags::OPEN)
+                .unwrap();
+            let mut buf = [MaybeUninit::uninit(); 1024];
+            let mut events = inotify::Reader::new(&watcher, &mut buf);
+            let mut rows = [Vec::new(), Vec::new()];
+            let mut opens = [0usize; 2];
+            for trial in 0..WARMUPS + TRIALS {
+                for index in [trial % 2, 1 - trial % 2] {
+                    let pin = (index == 1).then_some(handle.as_str());
+                    let result = host
+                        .trial(&name, pin, expected.ok_or(Error::Withheld))
+                        .unwrap();
+                    let mut count = 0;
+                    loop {
+                        match events.next() {
+                            Ok(item) => {
+                                assert!(item.events().contains(inotify::ReadFlags::OPEN));
+                                count += 1;
+                            }
+                            Err(rustix::io::Errno::AGAIN) => break,
+                            Err(error) => panic!("source watch failed {error}"),
+                        }
+                    }
+                    assert_eq!(count, 1 - index);
+                    if trial >= WARMUPS {
+                        rows[index].push(result);
+                        opens[index] += count;
+                    }
+                }
+            }
+            let cold = report(&name, "cold", &rows[0], opens[0]);
+            let replay = report(&name, "replay", &rows[1], opens[1]);
+            let passed = replay.1 * 100 <= cold.1 * 110
+                && if size == 4096 {
+                    replay.0 <= 1_000_000
+                } else {
+                    replay.0 * 100 <= cold.0 * 80
+                };
+            host.revoke(&handle).unwrap();
+            host.trial(&name, Some(&handle), Err(Error::Stale)).unwrap();
+            println!(
+                "runner {name} gate={passed} useful={} withheld={} revoked_handle_checks=1",
+                if expected.is_some() { 2 * TRIALS } else { 0 },
+                if expected.is_none() { 2 * TRIALS } else { 0 }
+            );
+            gates &= passed;
+        }
+        assert!(gates, "replay did not meet the declared latency contract");
+    }
+}
+
 fn main() {
     let args: Vec<_> = env::args().collect();
+    #[cfg(all(feature = "local-runner", target_os = "linux", target_arch = "x86_64"))]
+    if args.get(1).map(String::as_str) == Some("runner") {
+        runner::run();
+        return;
+    }
     if let [_, child, path, variant] = args.as_slice()
         && child == "trial"
     {
