@@ -324,6 +324,7 @@ pub struct Session {
     nonce: [u8; 16],
     next: u64,
     scripts: VecDeque<Script>,
+    pub(super) grants: Vec<super::facts::Grant>,
     closed: bool,
 }
 
@@ -336,6 +337,7 @@ impl Session {
             nonce,
             next: 0,
             scripts: VecDeque::new(),
+            grants: Vec::new(),
             closed: false,
         })
     }
@@ -343,6 +345,7 @@ impl Session {
     pub fn close(&mut self) {
         self.closed = true;
         self.scripts.clear();
+        self.grants.clear();
     }
 
     pub fn authorize(&self, authority: &Authority) -> Result<(), Error> {
@@ -352,7 +355,7 @@ impl Session {
         Ok(())
     }
 
-    fn handle(&mut self) -> Result<String, Error> {
+    pub(super) fn handle(&mut self) -> Result<String, Error> {
         self.next = self.next.checked_add(1).ok_or(Error::Busy)?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(&self.nonce);
