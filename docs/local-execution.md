@@ -126,12 +126,15 @@ computation still relies on the tool's semantics. Do not add Bash to that trust 
 ## R · Load once, run a version
 
 Use an opt-in host adapter. This is the proposed protocol, shown with invented
-handles. A trusted operator selects the runtime image, a sealed public script
-and a fixed input grant. The host presents the following session operation to
-the harness over an authenticated private channel. The agent supplies no host
-path, executable, policy, socket or environment. The call is not nested Bash text.
+handles. Only the authenticated host control channel can select a runtime image,
+load or refresh files, issue grants and revoke handles. The recipient channel
+accepts only `stage_v1` and `run_v1`. Derive identity and role from the channel.
+These are adapter calls outside Bash. The agent supplies no host path,
+executable, policy, socket or environment.
 
 ```text
+agent      stage_v1{literal:"echo done"}                   -> s16
+agent      run_v1{script:s16, input:none}                  -> ok("done\n")
 operator   load(public report.sh revision A, bash-v1)     -> s17
 operator   grant(rows-v1, fixed snapshot Q, recipient)     -> g4
 agent      run_v1{script:s17, input:g4}                    -> ok("Rows: 42\n")
@@ -140,10 +143,11 @@ operator   refresh(public report.sh revision B, bash-v1)  -> s18, revoke s17
 agent      run_v1{script:s17, input:g4}                    -> denied(run_stale)
 ```
 
-A second useful case is a large, dynamically generated public script with
-`input:none`. Let an agent stage its own already-public script as bounded
-literal bytes through the adapter. The same limits and isolation apply. This
-avoids extra operator approval per edit. Public means already releasable to the
+An agent can stage its own large, dynamically generated public script without
+extra operator approval per edit. Keep the literal scoped to the authenticated
+recipient who supplied it. Never resolve a file reference or accept a caller's
+public flag. Bound the frame before allocation and the decoded script before
+staging. The same isolation applies. Public means already releasable to this
 recipient, including all source text. Never infer it from an extension.
 
 **Load.** Accept one regular public file through a trusted opened snapshot or one
@@ -155,12 +159,13 @@ all are busy. Identity includes immutable bytes, runtime image and API version.
 Scope opaque non-reused handles to a recipient, host session, project and policy
 generation. The host serializes authorization and revocation. No disk cache.
 
-**Run.** Request one handle with no input or one released scalar grant. Reject
+**Run.** Request one handle with stdin at EOF or one released scalar grant. Reject
 unknown fields. Resolve current host policy, principal, grant, expiry, runtime
-and backend every time. Pin the entry for this execution. Authorize again at
-release under the same generation. Replacement or revocation blocks subsequent
-release, including buffered results. Close a session on loss of authoritative
-state. A live-path request always reloads. Editing a path cannot change the bytes
+and backend every time. Pin the entry for this execution. After audit, serialize
+the final authority check and release decision with revocation. Withhold even
+buffered results if the generation changed, the script went stale or the grant
+expired or was revoked. Close a session on loss of authoritative state.
+A live-path request always reloads. Editing a path cannot change the bytes
 of a pinned version. No reliance on mtimes, watchers, markers or hook verdicts.
 A warm run avoids reopening the original path or reparsing in Veil. Bash still
 reads and interprets its copy. No claim of zero CPU or deterministic Bash output.
@@ -187,6 +192,8 @@ processes, sockets, network, IPC, broker, registry, service credentials, debug
 logs or other file descriptors. Use a reviewed syscall policy and drop privileges.
 Host owns pipes and a non-delegated per-job [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 subtree before untrusted code starts. Trial 32 processes, 128 MiB and 5 seconds.
+Cap concurrent jobs across host sessions. When full, return `run_busy` before
+spawn without queuing. Hold each slot until teardown is proven.
 Kill the subtree on cancellation, timeout, parent loss, open pipes or overflow.
 A separate supervisor must reap on host loss. Require proof of quiescence before
 reuse or release. Quarantine the session on cleanup failure. A binary's presence
@@ -196,7 +203,7 @@ pending equivalent tests. H and B apply on existing supported platforms.
 **Return.** Buffer up to 64 KiB combined stdout and stderr privately. No PTY,
 partial progress, worker files, registration or raw failure details. On successful
 exit with clean EOF and a quiescent job, check UTF-8, NUL absence, both streams
-and their four joins with the reusable scanner. Recheck authority and audit
+and their four joins with the reusable scanner. Audit and recheck authority
 before sending a complete framed response with separate channels. On any failure
 return a fixed code only. Logs contain event IDs, contract versions, outcome
 and coarse duration only. Known public input and the expressly released scalar
@@ -266,7 +273,7 @@ means no result. H uses existing deny, warn and logging rules.
 | R1 unit + host | C07/T07, C08/T08 | Replay A, edit live path with preserved size/time, refresh B, change image, evict, revoke mid-run, restart host → pinned A until refresh, B only by new handle, stale requests refused and no late release. |
 | R2 integration | C09/T09 | 42 records and a private canary → Bash prints `Rows: 42` only. Empty → 0. Invalid, oversized, unapproved, foreign or filtered requests yield no fact. |
 | R3 Linux e2e | C10/T10, C11/T11 | Real long script plus probes of ambient inputs, sibling scratch, networking, held pipes, detached child, crash, host loss, cancellation and overflow → useful public success, zero forbidden access and zero surviving descendants. |
-| R4 harness e2e | C12/T12, C13/T13 | Observe the receiving test harness on success, split finding, audit failure, truncated frame, unavailable backend and forged marker → exactly approved complete results, no denied canary in client, logs, artifacts or subsequent Reads, no fallback launch. |
+| R4 harness e2e | C12/T12, C13/T13 | Stage and replay a 300-command literal. Try a recipient control call, revoke a grant during audit, saturate job slots, split a finding, fail audit, truncate a frame, disable the backend and forge a marker → only approved complete results, no denied canary in client, logs, artifacts or subsequent Reads, no fallback launch. |
 
 ### Build order and stop conditions
 
@@ -281,7 +288,7 @@ work. Depend only on the inputs named in each row.
 | D4 · .3 | D3 → audited registration | I06, B2 plus migration notes |
 | D5 · .4 | Public bytes → pinned session API | I07–08, R1 including mid-run revocation |
 | D6 · .5 | D5 → immutable fact grant | I09, R2 including unauthorized control |
-| D7 · .6 | Linux host → tested isolation backend | I10–11, real R3. Leave disabled on any failure |
+| D7 · .6 | D5 Cargo feature and runner module, Linux host → tested isolation backend | I10–11, real R3. Leave disabled on any failure |
 | D8 · .7 | D3, D5–7 → feature-gated service | I05, I08, I10–13, R4 protocol checks |
 | D9 · .8 | D8 plus benchmark target from D2 → compare warm and cold | I07–08, measured limits below |
 | D10 · .9 | D9 → opt-in adapter, doctor, docs and end-to-end script | I12–13, actual R3–4 on the named host and a receiving harness |
