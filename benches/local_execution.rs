@@ -68,6 +68,7 @@ fn measure(path: &Path, variant: &str) -> (u128, u64, usize, bool, bool, bool) {
 mod runner {
     use rustix::fs::inotify;
     use serde_json::json;
+    use std::os::unix::fs::DirBuilderExt;
     use std::{
         env, fs,
         mem::MaybeUninit,
@@ -135,8 +136,13 @@ mod runner {
         group: &Path,
     ) -> Vec<(String, usize, Option<usize>)> {
         fs::create_dir(directory).unwrap();
+        let inventory = directory.join("inventory");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&inventory)
+            .unwrap();
         let rows = "PRIVATE-ROWS-CANARY\n".repeat(42);
-        fs::write(directory.join("rows"), &rows).unwrap();
+        fs::write(inventory.join("rows"), &rows).unwrap();
         let mut scripts = serde_json::Map::new();
         let mut cases = Vec::new();
         for size in [4096, 262144] {
@@ -155,14 +161,14 @@ mod runner {
                     ":\n".repeat(300)
                 );
                 script.push_str(&"p".repeat(size - script.len()));
-                fs::write(directory.join(&name), &script).unwrap();
+                fs::write(inventory.join(&name), &script).unwrap();
                 scripts.insert(name.clone(), json!({"path":name,"digest":blake3::hash(script.as_bytes()).to_hex().to_string()}));
                 cases.push((name, size, output));
             }
         }
         let policy = json!({
             "project":"bench","generation":1,"operator":1,"recipient":65534,
-            "image":image,"cgroup":group,"directory":directory,"inventory":directory,
+            "image":image,"cgroup":group,"directory":directory,"inventory":inventory,
             "runtime":blake3::Hash::from_bytes(image_digest(image).unwrap()).to_hex().to_string(),
             "bwrap":blake3::hash(&fs::read("/usr/bin/bwrap").unwrap()).to_hex().to_string(),
             "scripts":scripts,"facts":{"rows":{"path":"rows","digest":blake3::hash(rows.as_bytes()).to_hex().to_string()}}
@@ -184,8 +190,7 @@ mod runner {
     }
 
     pub fn run() {
-        let directory =
-            std::path::PathBuf::from(format!("/var/lib/veil-bench-{}", std::process::id()));
+        let directory = std::path::PathBuf::from(format!("/run/veil-bench-{}", std::process::id()));
         let image = env::var("VEIL_TEST_IMAGE").unwrap();
         let group = env::var("VEIL_TEST_CGROUP").unwrap();
         let cases = fixture(&directory, Path::new(&image), Path::new(&group));
@@ -205,9 +210,18 @@ mod runner {
             let watcher =
                 inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)
                     .unwrap();
-            inotify::add_watch(&watcher, directory.join(&name), inotify::WatchFlags::OPEN).unwrap();
-            inotify::add_watch(&watcher, directory.join("rows"), inotify::WatchFlags::OPEN)
-                .unwrap();
+            inotify::add_watch(
+                &watcher,
+                directory.join("inventory").join(&name),
+                inotify::WatchFlags::OPEN,
+            )
+            .unwrap();
+            inotify::add_watch(
+                &watcher,
+                directory.join("inventory/rows"),
+                inotify::WatchFlags::OPEN,
+            )
+            .unwrap();
             let mut buf = [MaybeUninit::uninit(); 1024];
             let mut events = inotify::Reader::new(&watcher, &mut buf);
             let mut rows = [Vec::new(), Vec::new()];

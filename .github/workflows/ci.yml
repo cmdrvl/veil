@@ -136,13 +136,15 @@ jobs:
         run: |
           set -euo pipefail
           cargo bench --locked --features local-runner --bench local_execution --no-run --message-format=json | jq -r 'select(.target.name=="local_execution" and .executable!=null) | .executable' > "$RUNNER_TEMP/bench-bin"
+          detector_status=0
+          cargo bench --locked --bench boundary_detectors_latency || detector_status=$?
           runner_status=0
           # Keep the parent and its workers on the same CPU for both variants.
           cargo build --locked --release --features local-runner --bin veil-runner
           sudo install -m 0555 target/release/veil-runner /var/lib/veil-release-client
           sudo install -m 0555 "$(cat "$RUNNER_TEMP/bench-bin")" /var/lib/veil-bench
           sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE=/var/lib/veil-image VEIL_TEST_CGROUP=/sys/fs/cgroup/veil-ci VEIL_TEST_CLIENT=/var/lib/veil-release-client VEIL_TEST_SHELL=/var/lib/veil-shell taskset --cpu-list 1 /usr/bin/time -f 'peak_rss_kib=%M' /var/lib/veil-bench runner || runner_status=$?
-          cargo bench --locked --bench boundary_detectors_latency
+          test "$detector_status" -eq 0
           exit "$runner_status"
 
   linux-landlock-sandbox:
