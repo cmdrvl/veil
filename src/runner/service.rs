@@ -304,9 +304,7 @@ impl Host {
                     &mut Times::default(),
                 );
             }
-            let response = self.control(message)?;
-            self.audit("control", start)?;
-            write_frame(&mut socket, &response)
+            self.deliver_control(&mut socket, message, start)
         })();
         if let Err(mut error) = result {
             if error != Error::AuditFailed && self.audit(error.code(), start).is_err() {
@@ -321,6 +319,17 @@ impl Host {
                 );
             }
         }
+    }
+
+    fn deliver_control(
+        &self,
+        socket: &mut UnixStream,
+        message: Request,
+        start: Instant,
+    ) -> Result<(), Error> {
+        let response = self.control(message)?;
+        self.audit("control", start)?;
+        write_frame(socket, &response)
     }
 
     fn supervise(&self, mut intake: Intake) -> Result<(), Error> {
@@ -458,8 +467,22 @@ impl Benchmark {
         })
     }
 
+    // Cold loading is a separate operator exchange. Include the same audit
+    // and response validation required before a client can use its handle.
+    fn control(&self, request: Request) -> Result<Response, Error> {
+        let (mut client, mut server) = UnixStream::pair().map_err(|_| Error::Unavailable)?;
+        let start = Instant::now();
+        write_frame(&mut client, &request)?;
+        let incoming: Request = read_frame(&mut server)?;
+        incoming.check_role(Role::Operator)?;
+        self.host.deliver_control(&mut server, incoming, start)?;
+        let response: Response = read_frame(&mut client)?;
+        response.validate(&request)?;
+        Ok(response)
+    }
+
     pub fn grant(&mut self) -> Result<(), Error> {
-        let Response::Granted { grant } = self.host.control(Request::Grant {
+        let Response::Granted { grant } = self.control(Request::Grant {
             snapshot: "rows".to_owned(),
             expires_unix: now()? + 3600,
         })?
@@ -471,7 +494,7 @@ impl Benchmark {
     }
 
     pub fn load(&self, name: &str) -> Result<String, Error> {
-        let Response::Staged { script } = self.host.control(Request::Load {
+        let Response::Staged { script } = self.control(Request::Load {
             snapshot: name.to_owned(),
         })?
         else {
@@ -481,7 +504,7 @@ impl Benchmark {
     }
 
     pub fn revoke(&self, script: &str) -> Result<(), Error> {
-        self.host.control(Request::Revoke {
+        self.control(Request::Revoke {
             script: script.to_owned(),
         })?;
         Ok(())
