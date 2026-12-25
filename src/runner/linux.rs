@@ -261,6 +261,9 @@ fn capture(child: &mut Child, group: &Path, cancelled: &AtomicBool) -> Result<Ou
         }
         if let Some(status) = child.try_wait().map_err(|_| Error::Failed)? {
             if !status.success() {
+                if output.stderr.starts_with(b"bwrap:") {
+                    return Err(Error::Unavailable);
+                }
                 return Err(if status.code() == Some(125) {
                     Error::Unavailable
                 } else {
