@@ -117,6 +117,11 @@ pub fn request(path: &Path, message: &Request) -> Result<Response, Error> {
     exchange(path, message)
 }
 
+pub fn operator_request(path: &Path, message: &Request) -> Result<Response, Error> {
+    message.check_role(Role::Operator)?;
+    exchange(path, message)
+}
+
 pub fn status(path: &Path) -> Result<(), Error> {
     exchange(path, &Request::Status).map(|_| ())
 }

@@ -307,7 +307,7 @@ impl Host {
         write_frame(socket, &result)
     }
 
-    fn exchange(&self, role: Role, mut socket: UnixStream) {
+    fn exchange(&self, role: Role, mut socket: UnixStream, times: &mut Times) {
         let start = Instant::now();
         let result = (|| {
             self.channels.authenticate(&socket, role)?;
@@ -320,20 +320,16 @@ impl Host {
                 return write_frame(&mut socket, &response);
             }
             if let Request::RunV1 { script, input } = message {
-                return self.run(
-                    &mut socket,
-                    &script,
-                    input.as_deref(),
-                    start,
-                    &mut Times::default(),
-                );
+                return self.run(&mut socket, &script, input.as_deref(), start, times);
             }
             self.deliver_control(&mut socket, message, start)
         })();
         if let Err(mut error) = result {
+            let audit = Instant::now();
             if error != Error::AuditFailed && self.audit(error.code(), start).is_err() {
                 error = Error::AuditFailed;
             }
+            times.audit = audit.elapsed();
             if error != Error::Cancelled {
                 let _ = write_frame(
                     &mut socket,
@@ -365,7 +361,9 @@ impl Host {
                 match intake.receive() {
                     Ok(None) => continue,
                     Ok(Some((role, socket))) if connections.len() < 16 => {
-                        connections.push(scope.spawn(move || self.exchange(role, socket)));
+                        connections.push(
+                            scope.spawn(move || self.exchange(role, socket, &mut Times::default())),
+                        );
                     }
                     Ok(Some((_, mut socket))) => {
                         let _ = write_frame(
@@ -481,11 +479,11 @@ fn start(host: Host) -> Result<(Host, Intake), Error> {
     Ok((host, Intake::start(operator, recipient)?))
 }
 
-/// Benchmark the same policy, worker, screening, audit and framed delivery as
-/// the listener. Only the initial connection uses a local socket pair.
+/// Benchmark a real service with distinct operator and recipient processes.
 #[doc(hidden)]
 pub struct Benchmark {
     host: Host,
+    intake: Intake,
     grant: String,
 }
 
@@ -499,23 +497,89 @@ impl Benchmark {
             &digest(&item.bwrap)?,
             &digest(&item.runtime)?,
         )?;
-        let host = open_host(cfg, Arc::new(backend), &Supervisor::default())?;
+        let (host, intake) = start(open_host(cfg, Arc::new(backend), &Supervisor::default())?)?;
         Ok(Self {
             host,
+            intake,
             grant: String::new(),
         })
     }
 
-    // Cold loading is a separate operator exchange. Include the same audit
-    // and response validation required before a client can use its handle.
-    fn control(&self, request: Request) -> Result<Response, Error> {
-        let (mut client, mut server) = UnixStream::pair().map_err(|_| Error::Unavailable)?;
-        let start = Instant::now();
-        write_frame(&mut client, &request)?;
-        let incoming: Request = read_frame(&mut server)?;
-        incoming.check_role(Role::Operator)?;
-        self.host.deliver_control(&mut server, incoming, start)?;
-        let response: Response = read_frame(&mut client)?;
+    fn exchange(
+        &mut self,
+        role: Role,
+        message: &Request,
+        times: &mut Times,
+    ) -> Result<std::process::Output, Error> {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let directory = &self.host.config.directory;
+        let mut command = match role {
+            Role::Operator => {
+                let mut command =
+                    Command::new(std::env::current_exe().map_err(|_| Error::Unavailable)?);
+                command
+                    .env_clear()
+                    .arg("bench-operator")
+                    .arg(directory.join("operator.sock"));
+                command
+                    .uid(self.host.config.operator)
+                    .gid(self.host.config.operator);
+                command
+            }
+            Role::Recipient => {
+                let mut command = Command::new("/bin/bash");
+                command
+                    .env_clear()
+                    .arg(std::env::var_os("VEIL_TEST_SHELL").ok_or(Error::Unavailable)?)
+                    .arg("--request")
+                    .arg(std::env::var_os("VEIL_TEST_CLIENT").ok_or(Error::Unavailable)?);
+                command.env("VEIL_RUNNER_SOCKET", directory.join("recipient.sock"));
+                command
+                    .uid(self.host.config.recipient)
+                    .gid(self.host.config.recipient);
+                command
+            }
+        };
+        let mut child = command
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| Error::Unavailable)?;
+        let bytes = serde_json::to_vec(message).map_err(|_| Error::Invalid)?;
+        child
+            .stdin
+            .take()
+            .ok_or(Error::Failed)?
+            .write_all(&bytes)
+            .map_err(|_| Error::Failed)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some((listener, socket)) = self.intake.receive()? {
+                if listener != role {
+                    return Err(Error::Denied);
+                }
+                self.host.exchange(listener, socket, times);
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Cancelled);
+            }
+        }
+        let receive = Instant::now();
+        let output = child.wait_with_output().map_err(|_| Error::Failed)?;
+        times.receive = receive.elapsed();
+        Ok(output)
+    }
+
+    fn control(&mut self, request: Request) -> Result<Response, Error> {
+        let output = self.exchange(Role::Operator, &request, &mut Times::default())?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(Error::Failed);
+        }
+        let response: Response = super::session::decode(&output.stdout)?;
         response.validate(&request)?;
         Ok(response)
     }
@@ -532,7 +596,7 @@ impl Benchmark {
         Ok(())
     }
 
-    pub fn load(&self, name: &str) -> Result<String, Error> {
+    pub fn load(&mut self, name: &str) -> Result<String, Error> {
         let Response::Staged { script } = self.control(Request::Load {
             snapshot: name.to_owned(),
         })?
@@ -542,7 +606,7 @@ impl Benchmark {
         Ok(script)
     }
 
-    pub fn revoke(&self, script: &str) -> Result<(), Error> {
+    pub fn revoke(&mut self, script: &str) -> Result<(), Error> {
         self.control(Request::Revoke {
             script: script.to_owned(),
         })?;
@@ -550,12 +614,11 @@ impl Benchmark {
     }
 
     pub fn trial(
-        &self,
+        &mut self,
         name: &str,
         pin: Option<&str>,
         expected: Result<usize, Error>,
     ) -> Result<Times, Error> {
-        let (mut client, mut server) = UnixStream::pair().map_err(|_| Error::Unavailable)?;
         let mut times = Times::default();
         let start = Instant::now();
         let loaded;
@@ -570,40 +633,25 @@ impl Benchmark {
             script: handle.to_owned(),
             input: Some(self.grant.clone()),
         };
-        write_frame(&mut client, &request)?;
-        let Request::RunV1 { script, input } = read_frame(&mut server)? else {
-            return Err(Error::Invalid);
-        };
-        if let Err(error) = self
-            .host
-            .run(&mut server, &script, input.as_deref(), start, &mut times)
-        {
-            let audit = Instant::now();
-            self.host.audit(error.code(), start)?;
-            times.audit = audit.elapsed();
-            write_frame(
-                &mut server,
-                &Response::Refused {
-                    code: error.code().to_owned(),
-                },
-            )?;
-        }
-        let receive = Instant::now();
-        let response: Response = read_frame(&mut client)?;
-        let outcome = response.validate(&request);
-        times.receive = receive.elapsed();
+        let output = self.exchange(Role::Recipient, &request, &mut times)?;
         times.total = start.elapsed();
-        match (expected, outcome, response) {
-            (Err(expected), Err(actual), Response::Refused { .. }) if expected == actual => {
+        match expected {
+            Err(error)
+                if output.status.code() == Some(1)
+                    && output.stdout.is_empty()
+                    && output.stderr == format!("{}\n", error.code()).as_bytes() =>
+            {
                 Ok(times)
             }
-            (Ok(n), Ok(()), Response::Result { stdout, stderr })
-                if stdout.len() == n
-                    && stderr.is_empty()
+            Ok(n)
+                if output.status.success()
+                    && output.stdout.len() == n
+                    && output.stderr.is_empty()
                     && (n == 0
-                        || stdout
-                            .strip_suffix("Rows: 42")
-                            .is_some_and(|padding| padding.bytes().all(|b| b == b' '))) =>
+                        || output
+                            .stdout
+                            .strip_suffix(b"Rows: 42")
+                            .is_some_and(|padding| padding.iter().all(|&byte| byte == b' '))) =>
             {
                 Ok(times)
             }

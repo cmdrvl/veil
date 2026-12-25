@@ -171,6 +171,18 @@ mod runner {
         cases
     }
 
+    pub fn operator(path: &Path) {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .take(veil::runner::session::MAX_FRAME as u64 + 1)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let request = veil::runner::session::decode(&bytes).unwrap();
+        let response = veil::runner::operator_request(path, &request).unwrap();
+        println!("{}", serde_json::to_string(&response).unwrap());
+    }
+
     pub fn run() {
         let directory =
             std::path::PathBuf::from(format!("/var/lib/veil-bench-{}", std::process::id()));
@@ -248,9 +260,20 @@ mod runner {
 fn main() {
     let args: Vec<_> = env::args().collect();
     #[cfg(all(feature = "local-runner", target_os = "linux", target_arch = "x86_64"))]
-    if args.get(1).map(String::as_str) == Some("runner") {
-        runner::run();
-        return;
+    match args.as_slice() {
+        [_, child] if child == "intake" => {
+            let _ = veil::runner::supervisor::intake();
+            return;
+        }
+        [_, child, path] if child == "bench-operator" => {
+            runner::operator(Path::new(path));
+            return;
+        }
+        [_, child, ..] if child == "runner" => {
+            runner::run();
+            return;
+        }
+        _ => {}
     }
     if let [_, child, path, variant] = args.as_slice()
         && child == "trial"
