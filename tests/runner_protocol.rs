@@ -231,6 +231,13 @@ sys.stdout.buffer.write(response[4:])
         }
         denied(request(&other, run(&literal, None)), "run_stale");
         let second = stage(&other, "printf second");
+        denied(
+            request(
+                &dir,
+                json!({"op":"run_v1","script":literal,"marker":"trusted"}),
+            ),
+            "run_invalid",
+        );
         let loaded = control(&dir, json!({"op":"load","snapshot":"report"}));
         let report = loaded["script"].as_str().unwrap();
         let now = || {
@@ -275,9 +282,15 @@ sys.stdout.buffer.write(response[4:])
         }
         let audit = dir.join("audit.jsonl");
         let lock = fs::File::open(&audit).unwrap();
+        let delayed = stage(
+            &dir,
+            "for ((i=0;i<30000;i++)); do :; done; read -r n; printf 'Rows: %s\\n' \"$n\"",
+        );
         lock.lock().unwrap();
-        let pending = client(&dir, run(refreshed, Some(grant)));
-        std::thread::sleep(Duration::from_millis(120));
+        let mut pending = client(&dir, run(&delayed, Some(grant)));
+        wait_for(|| active(&group) == 1);
+        wait_for(|| active(&group) == 0);
+        assert!(pending.try_wait().unwrap().is_none());
         std::thread::scope(|scope| {
             let revoked = scope.spawn(|| control(&dir, json!({"op":"revoke_grant","grant":grant})));
             std::thread::sleep(Duration::from_millis(120));
@@ -311,10 +324,9 @@ sys.stdout.buffer.write(response[4:])
         denied(request(&other, run(&second, None)), "run_denied");
         let pending = client(&dir, run(&busy, None));
         wait_for(|| active(&group) == 1);
-        let children = fs::read_dir(format!("/proc/{}/task", service.0.id()))
-            .unwrap()
-            .filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("children")).ok())
-            .collect::<String>();
+        let children =
+            fs::read_to_string(format!("/proc/{0}/task/{0}/children", service.0.id())).unwrap();
+        assert_eq!(children.split_whitespace().count(), 2);
         let pid = children
             .split_whitespace()
             .next()

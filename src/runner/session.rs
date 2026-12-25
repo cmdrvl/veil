@@ -153,14 +153,19 @@ fn remaining(deadline: Instant) -> Result<Duration, Error> {
         .ok_or(Error::Cancelled)
 }
 
-fn take(socket: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<(), Error> {
+fn take(
+    socket: &mut UnixStream,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+    eof: Error,
+) -> Result<(), Error> {
     while !bytes.is_empty() {
         socket
             .set_read_timeout(Some(remaining(deadline)?))
             .map_err(|_| Error::Cancelled)?;
         let n = socket.read(bytes).map_err(|_| Error::Cancelled)?;
         if n == 0 {
-            return Err(Error::Invalid);
+            return Err(eof);
         }
         bytes = &mut bytes[n..];
     }
@@ -170,13 +175,13 @@ fn take(socket: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Res
 pub fn read_frame<T: DeserializeOwned>(socket: &mut UnixStream) -> Result<T, Error> {
     let deadline = Instant::now() + TRANSFER;
     let mut prefix = [0; 4];
-    take(socket, &mut prefix, deadline)?;
+    take(socket, &mut prefix, deadline, Error::Cancelled)?;
     let length = u32::from_be_bytes(prefix) as usize;
     if length == 0 || length > MAX_FRAME {
         return Err(Error::Invalid);
     }
     let mut bytes = vec![0; length];
-    take(socket, &mut bytes, deadline)?;
+    take(socket, &mut bytes, deadline, Error::Invalid)?;
     socket
         .set_read_timeout(Some(remaining(deadline)?))
         .map_err(|_| Error::Cancelled)?;
