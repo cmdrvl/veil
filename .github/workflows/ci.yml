@@ -128,7 +128,7 @@ jobs:
           sudo install -m 0555 target/debug/veil-runner /var/lib/veil-client
           sudo install -m 0555 target/debug/veil /var/lib/veil-doctor
           sudo install -m 0555 tests/e2e_local_execution.sh /var/lib/veil-shell
-          sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE="$image" VEIL_TEST_CGROUP="$group" VEIL_TEST_CLIENT=/var/lib/veil-client VEIL_TEST_DOCTOR=/var/lib/veil-doctor VEIL_TEST_PROTOCOL="$(cat "$RUNNER_TEMP/protocol-bin")" bash /var/lib/veil-shell
+          sudo -H env PATH=/usr/bin:/bin VEIL_TEST_IMAGE="$image" VEIL_TEST_CGROUP="$group" VEIL_TEST_CLIENT=/var/lib/veil-client VEIL_TEST_DOCTOR=/var/lib/veil-doctor VEIL_TEST_PROTOCOL="$(cat "$RUNNER_TEMP/protocol-bin")" bash /var/lib/veil-shell
 
       - name: Measure native replay and the separate detector baseline
         if: github.event_name == 'workflow_dispatch'

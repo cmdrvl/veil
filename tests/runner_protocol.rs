@@ -246,7 +246,11 @@ sys.stdout.buffer.write(response[4:])
         let mut hook = Command::new(std::env::var("VEIL_TEST_DOCTOR").unwrap())
             .env_clear()
             .current_dir(dir)
-            .env("VEIL_PROTECTED", dir.join("inventory"))
+            .env(
+                "HOME",
+                std::env::var_os("HOME").expect("hook requires the test host account home"),
+            )
+            .env("VEIL_PROTECTED", &path)
             .env("VEIL_AUDIT_LOG", "false")
             .env("VEIL_POLICY", "deny")
             .stdin(Stdio::piped())
@@ -260,7 +264,11 @@ sys.stdout.buffer.write(response[4:])
             .write_all(message.to_string().as_bytes())
             .unwrap();
         let output = hook.wait_with_output().unwrap();
-        assert!(output.status.success());
+        assert!(
+            output.status.success(),
+            "hook exit status {}",
+            output.status
+        );
         let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
         assert!(!String::from_utf8_lossy(&output.stdout).contains("PRIVATE-ROWS-CANARY"));
