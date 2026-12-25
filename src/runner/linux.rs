@@ -38,6 +38,33 @@ fn regular_owned(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+fn trusted_directory(path: &Path) -> Result<(), Error> {
+    let meta = fs::symlink_metadata(path).map_err(|_| Error::Unavailable)?;
+    if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
+
+fn validate_image(image: &Path) -> Result<(), Error> {
+    for parent in image.ancestors() {
+        trusted_directory(parent)?;
+    }
+    let mut pending = vec![image.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).map_err(|_| Error::Unavailable)? {
+            let path = entry.map_err(|_| Error::Unavailable)?.path();
+            if path.is_dir() {
+                trusted_directory(&path)?;
+                pending.push(path);
+            } else {
+                regular_owned(&path)?;
+            }
+        }
+    }
+    regular_owned(&image.join("bin/bash"))
+}
+
 fn control(path: &Path, key: &str, value: &str) -> Result<(), Error> {
     let mut file = File::options()
         .write(true)
@@ -99,7 +126,8 @@ impl Backend {
         }
         let lock = File::open(&root).map_err(|_| Error::Unavailable)?;
         lock.try_lock().map_err(|_| Error::Busy)?;
-        regular_owned(&image.join("bin/bash"))?;
+        validate_image(&image)?;
+        // Reconcile all slots before admitting any session.
         let mut groups = Vec::new();
         for slot in 0..JOBS {
             let group = root.join(format!("job-{slot}"));
@@ -261,14 +289,7 @@ fn capture(child: &mut Child, group: &Path, cancelled: &AtomicBool) -> Result<Ou
         }
         if let Some(status) = child.try_wait().map_err(|_| Error::Failed)? {
             if !status.success() {
-                if output.stderr.starts_with(b"bwrap:") {
-                    return Err(Error::Unavailable);
-                }
-                return Err(if status.code() == Some(125) {
-                    Error::Unavailable
-                } else {
-                    Error::Failed
-                });
+                return Err(Error::Failed);
             }
             if done == [true, true] {
                 if !empty(group)? {
