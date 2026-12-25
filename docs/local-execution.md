@@ -220,7 +220,7 @@ current CLI split. Arrows mean "calls". New files are proposals.
 | --- | --- |
 | H | `src/lib.rs` policy and rendering → `src/extract.rs` hook projection → `src/extract/script.rs` shared budgets and origin → `src/extract/decompose.rs` lexical spans and typed stops. `src/supervise.rs` keeps its independent deadline. |
 | B | `src/broker.rs` authorization, audit and commit → new `src/release.rs` result preparation → `src/derived.rs` source comparisons and registry, `src/broker_output.rs` shared stream views. Neither checker publishes results. |
-| R | New `src/runner/mod.rs` owns state machine and error mapping → `runner/session.rs` host channel, pinning and revocation, `runner/facts.rs` fixed reducer, `runner/linux.rs` confinement and job lifecycle, `release.rs` stream checks only. Separate service entry `src/bin/veil-runner.rs` under Cargo feature `local-runner`. Keep `veil` the default binary. |
+| R | New `src/runner/mod.rs` owns state machine and error mapping → `runner/session.rs` host channel, pinning and revocation, `runner/facts.rs` fixed reducer, `runner/linux.rs` confinement and job lifecycle, `release.rs` stream checks only. Set `required-features = ["local-runner"]` on `src/bin/veil-runner.rs` in Cargo and keep `default-run = "veil"`. |
 | Integration | `src/main.rs`, `src/cli.rs` and `src/operator.rs` expose capability in doctor only. `operator.json` and `README.md` describe supported commands and limits. Adapter bypasses neither hooks nor existing tool checks. No hook dispatch by command prefix. |
 
 ### Contracts and threats
@@ -287,14 +287,16 @@ work. Depend only on the inputs named in each row.
 | D3 · .2 | Current broker → common release checks | I05, B1 on direct and socket |
 | D4 · .3 | D3 → audited registration | I06, B2 plus migration notes |
 | D5 · .4 | Public bytes → pinned session API | I07–08, R1 including mid-run revocation |
-| D6 · .5 | D5 → immutable fact grant | I09, R2 including unauthorized control |
+| D6 · .5 | D5 → immutable fact grant | I09, R2 reducer and authority cases, exact stdin bytes for approved counts |
 | D7 · .6 | D5 Cargo feature and runner module, Linux host → tested isolation backend | I10–11, real R3. Leave disabled on any failure |
-| D8 · .7 | D3, D5–7 → feature-gated service | I05, I08, I10–13, R4 protocol checks |
+| D8 · .7 | D3, D5–7 → feature-gated service | I05, I08–13, R2 real Bash report and R4 protocol checks |
 | D9 · .8 | D8 plus benchmark target from D2 → compare warm and cold | I07–08, measured limits below |
 | D10 · .9 | D9 → opt-in adapter, doctor, docs and end-to-end script | I12–13, actual R3–4 on the named host and a receiving harness |
 
 **Measure before keeping complexity.** Register `benches/local_execution.rs`
-in Cargo. On one quiet fixed host and release profile use 20 warmups and 200
+in Cargo with `harness = false`. Keep `hook` available in the default build and
+gate `runner` on `local-runner`. Fail on an unavailable or unknown selection.
+On one quiet fixed host and release profile use 20 warmups and 200
 alternating measured repetitions per cell and variant. Record p50/p95, peak RSS,
 source opens, probe counts, allowed controls, missed reads and withheld results.
 Include failures. Keep case IDs and coarse times in end-to-end logs, never bodies.
@@ -313,8 +315,9 @@ and audit. Time the receiving client as well.
   empty/4/64 KiB output. Require zero live script or protected source opens on
   replay, ≤1 ms p95 lookup plus authorization for 4 KiB, ≥20% lower staging plus
   authorization p95 for 256 KiB and ≤10% end-to-end p95 regression. If reuse
-  adds insufficient value, retain one-shot snapshots and revise the advertised
-  interface before shipping. Keep scanner thresholds intact. The existing
+  adds insufficient value, retain one-shot snapshots for experiments and stop
+  before D10. Revising the interface requires revisiting the replay tests and
+  gates before shipping. Keep scanner thresholds intact. The existing
   detector-only 256 KiB benchmark exceeded its 5 ms budget on two local runs.
   That is an unresolved baseline, not a runner measurement.
 - Every gate also requires all expected useful controls and zero missed targeted
@@ -326,7 +329,8 @@ and audit. Time the receiving client as well.
 ### Commands from the repository root
 
 Commands for new targets apply once their stage is implemented. Require focused
-tests with each change and the common gates before landing.
+tests with each change and the common gates before landing. A filter matching
+zero tests or a skipped capability check does not satisfy its gate.
 
 ```bash
 # D1–2
@@ -336,10 +340,14 @@ cargo bench --locked --bench local_execution -- hook
 # D3–4
 cargo test --locked --test derived --test sandbox --test broker_output
 cargo bench --locked --bench boundary_detectors_latency
+# D5 onward, in addition to default checks
+cargo clippy --locked --all-targets --features local-runner -- -D warnings
+cargo test --locked --features local-runner
 # D5–8
 cargo test --locked --features local-runner --lib runner::session
 cargo test --locked --features local-runner --lib runner::facts
 cargo test --locked --features local-runner --test runner_linux -- --ignored
+cargo build --locked --release --features local-runner --bin veil-runner
 cargo test --locked --features local-runner --test runner_protocol
 # D9–10
 cargo bench --locked --features local-runner --bench local_execution -- runner
