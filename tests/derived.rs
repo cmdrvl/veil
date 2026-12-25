@@ -324,6 +324,100 @@ fn a_registered_output_is_readable_inside_a_protected_directory() {
 }
 
 #[test]
+fn a_failed_authorization_audit_creates_no_read_authority() {
+    let fixture = Fixture::new();
+    let path = fixture.home().join(".cmdrvl/logs/veil/audit.jsonl");
+    fs::create_dir_all(&path).unwrap();
+    fixture.withheld(&["shape", "data/ledger.csv"], "broker_audit_failed");
+    assert!(!fixture.registry().exists());
+    fixture.write("data/report.json", SHAPE_REPORT);
+    fixture.assert_denied("data/report.json", "the audit failed");
+}
+
+#[test]
+fn a_torn_authenticated_line_cannot_be_completed_by_a_later_append() {
+    let fixture = Fixture::new();
+    fixture.exec_to(&["shape", "data/ledger.csv"], "data/report.json");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.registry())
+        .unwrap();
+    let length = file.metadata().unwrap().len();
+    file.set_len(length - 1).unwrap();
+    fixture.assert_denied("data/report.json", "missing terminating LF");
+    fixture.withheld(&["shape", "data/ledger.csv"], "broker_output_copy");
+    fixture.exec_to(
+        &["profile", "print-summary", "data/ledger.csv"],
+        "data/summary.json",
+    );
+    fixture.assert_denied(
+        "data/report.json",
+        "retry must not authenticate the torn line",
+    );
+    fixture.assert_derived("data/summary.json", "later complete record");
+    assert_eq!(
+        fixture
+            .read_in("s2", fixture.path("data/summary.json"))
+            .action,
+        "deny"
+    );
+}
+
+#[test]
+fn failed_registry_append_withholds_an_audited_result() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.registry()).unwrap();
+    fixture.withheld(
+        &["shape", "data/ledger.csv"],
+        "broker_derived_registry_failed",
+    );
+    assert_eq!(
+        fixture.last_audit()["reason"],
+        "broker_derived_registry_failed"
+    );
+    fixture.write("data/report.json", SHAPE_REPORT);
+    fixture.assert_denied("data/report.json", "no registry entry");
+}
+
+#[test]
+fn concurrent_writers_publish_distinct_complete_records() {
+    let fixture = Fixture::new();
+    fixture.exec(&["shape", "data/ledger.csv"]);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.registry())
+        .unwrap();
+    file.set_len(10 * 1024 * 1024).unwrap();
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let fixture = &fixture;
+            scope.spawn(move || {
+                let session = format!("session-{i}");
+                let output = fixture.exec_in(Some(&session), &["shape", "data/ledger.csv"]);
+                assert!(output.status.success(), "{}", text(&output.stderr));
+            });
+        }
+    });
+    let registry = fs::read_to_string(fixture.registry()).unwrap();
+    let records: Vec<Value> = registry
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 8);
+    assert!(fixture.state().join("derived.jsonl.1").exists());
+    fixture.write("data/report.json", SHAPE_REPORT);
+    for i in 0..8 {
+        assert_eq!(
+            fixture
+                .read_in(&format!("session-{i}"), fixture.path("data/report.json"))
+                .action,
+            "allow"
+        );
+    }
+    fixture.assert_derived("data/report.json", "the original rotated record");
+}
+
+#[test]
 fn one_changed_byte_is_no_longer_derived() {
     let fixture = Fixture::new();
     fixture.exec_to(&["shape", "data/ledger.csv"], "data/report.json");
@@ -517,6 +611,45 @@ fn repeated_derived_sources_require_current_authority() {
 }
 
 #[test]
+fn file_notices_are_fixed_and_stdout_eligibility_is_independent_of_exit() {
+    for exit in [0, 1, 2] {
+        let fixture = Fixture::new();
+        fixture.write("data/old.json", "old");
+        fixture.tool("profile", &format!(
+            "#!/bin/sh\nmkdir data/pack\nprintf summary > data/pack/ok\ncp data/memo.txt data/pack/private-canary\nln -s ../memo.txt data/pack/link\nprintf 'approved summary'\nexit {exit}\n"
+        ));
+        let output = fixture.exec_in(
+            Some("s1"),
+            &[
+                "profile",
+                "data/memo.txt",
+                "--out",
+                "data/old.json",
+                "--out",
+                "data/pack",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(exit));
+        assert_eq!(output.stdout, b"approved summary");
+        let notices = if exit == 2 {
+            "veil exec: file_preexisting\nveil exec: file_exit\n"
+        } else {
+            "veil exec: file_preexisting\nveil exec: file_unverified\nveil exec: file_withheld\n"
+        };
+        assert_eq!(text(&output.stderr), notices);
+        fixture.write("data/printed", "approved summary");
+        fixture.assert_derived("data/printed", "clean stdout");
+        fixture.assert_denied("data/pack/private-canary", "copied input");
+        fixture.assert_denied("data/pack/link", "symlink");
+        if exit == 2 {
+            fixture.assert_denied("data/pack/ok", "tool failed");
+        } else {
+            fixture.assert_derived("data/pack/ok", "clean file");
+        }
+    }
+}
+
+#[test]
 fn a_file_written_under_out_is_checked_before_it_is_registered() {
     let fixture = Fixture::new();
     for (flag, name) in [("--out", "data/a.json"), ("--output", "data/b.json")] {
@@ -534,30 +667,18 @@ fn a_file_written_under_out_is_checked_before_it_is_registered() {
     fixture.assert_derived("data/e.json", "content, not name, carries the label");
 
     for (mode, why, refusal) in [
-        ("copy", "a raw copy", "it copies or repeats text of"),
-        (
-            "excerpt",
-            "an excerpt inside a report",
-            "it copies or repeats text of",
-        ),
-        (
-            "reflow",
-            "a reflowed excerpt",
-            "it copies or repeats text of",
-        ),
-        // the rows repeat no protected file, so only a detector can refuse them
-        ("rows", "rows the detectors flag", "a detector flagged it"),
-        ("binary", "binary output", "it is not text"),
-        ("hardlink", "a second name of the input", "a hard link"),
-        ("symlink", "a link to the input", "is a symlink"),
+        ("copy", "a raw copy", "file_withheld"),
+        ("excerpt", "an excerpt inside a report", "file_withheld"),
+        ("reflow", "a reflowed excerpt", "file_withheld"),
+        ("rows", "rows the detectors flag", "file_withheld"),
+        ("binary", "binary output", "file_withheld"),
+        ("hardlink", "a second name of the input", "file_unverified"),
+        ("symlink", "a link to the input", "file_unverified"),
     ] {
         let target = format!("data/{mode}.json");
         let output = fixture.exec(&["profile", mode, "data/memo.txt", "--out", &target]);
         let said = text(&output.stderr);
-        assert!(
-            said.contains("not registered") && said.contains(refusal),
-            "{mode}: expected `{refusal}`: {said}"
-        );
+        assert_eq!(said, format!("veil exec: {refusal}\n"), "{mode}");
         fixture.assert_denied(&target, why);
     }
 

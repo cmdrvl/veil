@@ -980,7 +980,10 @@ veil derived list                             # add --json for either
 audit`. When an agent runs `veil derived verify` on a protected path, the hook
 judges it like any other command that names the path, and denies it.
 
-**What is registered.** Each call that returns output adds one record. The record
+**What is registered.** Veil audits authorization before appending a signed
+record. An audit or registry error withholds the result. A connection can close
+after the append, so the record proves authorization, not delivery. An incomplete
+line cannot authorize a read, even after a later append. The record
 can unlock two things:
 
 - standard output on its own, as a shell redirect saves it;
@@ -995,7 +998,10 @@ invalid text or incomplete source comparison withholds both streams and prevents
 registration. These checks also apply on nonzero exits. A refused result uses
 exit 126. An individual rejected output file gets no read authority. The tool
 may already have written it to disk. Only stdout and eligible new files can
-earn read authority, and only if all of the following hold.
+earn read authority, and only if all of the following hold. File notices are
+limited to one of each applicable code in order. `file_preexisting` identifies
+a target that existed before execution, `file_exit` an ineligible exit status,
+`file_unverified` a read or size problem and `file_withheld` a rejected file.
 
 - It is text of at most 16 MiB, and no output detector flags it.
 - It is not a copy of, and repeats no text of, a file veil would not show. veil

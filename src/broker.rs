@@ -361,6 +361,24 @@ impl BrokerContext {
             mac: String::new(),
         };
         let notes = prepared.notes;
+        // Authorize before granting any subsequent Read. Communication can
+        // still fail after publication, so this audit is not a delivery receipt.
+        if self
+            .audit(
+                &request.tool,
+                &input_hash,
+                &output_hash,
+                output_bytes,
+                "allow",
+                None,
+                "derived",
+                enforcement,
+                origin,
+            )
+            .is_err()
+        {
+            return ToolResult::denied("broker_audit_failed");
+        }
         if registry.append(record).is_err() {
             return result_after_audit(
                 self.audit(
@@ -378,23 +396,6 @@ impl BrokerContext {
             );
         }
 
-        if self
-            .audit(
-                &request.tool,
-                &input_hash,
-                &output_hash,
-                output_bytes,
-                "allow",
-                None,
-                "derived",
-                enforcement,
-                origin,
-            )
-            .is_err()
-        {
-            return ToolResult::denied("broker_audit_failed");
-        }
-
         ToolResult {
             stdout,
             stderr,
@@ -403,8 +404,6 @@ impl BrokerContext {
             notes,
         }
     }
-
-    // The result is prepared in release.rs before publication.
 
     /// The directory the tool runs in, with symlinks resolved before it is
     /// compared with the project directory.

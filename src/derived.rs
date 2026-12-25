@@ -530,6 +530,18 @@ impl Registry {
 
     /// Signs `record` and appends it, rotating the registry as the audit log is.
     pub fn append(&self, mut record: Record) -> Result<(), String> {
+        use std::io::{Seek, SeekFrom};
+        // Rotation has its own lock. Serialize all writers across the
+        // size check, key creation, rotation and the complete append.
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.directory().join("derived.append.lock"))
+            .map_err(|error| error.to_string())?;
+        lock_in_time(&lock).map_err(|error| error.to_string())?;
         self.check()?;
         let key = self.key_or_create()?;
         record.mac = mac(&key, &record).to_hex().to_string();
@@ -541,9 +553,20 @@ impl Registry {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
+            .read(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&self.path)
             .map_err(failed)?;
+        if file.metadata().map_err(failed)?.len() != 0 {
+            file.seek(SeekFrom::End(-1)).map_err(failed)?;
+            let mut last = [0];
+            file.read_exact(&mut last).map_err(failed)?;
+            if last[0] != b'\n' {
+                // A bare LF could authenticate an earlier torn record.
+                file.write_all(b"!\n").map_err(failed)?;
+            }
+        }
         file.write_all(&line).map_err(failed)
     }
 
@@ -564,6 +587,8 @@ impl Registry {
                     path.display()
                 ));
             }
+            let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+            bytes.truncate(complete);
             contents.push((path, bytes));
         }
         Ok(contents)
@@ -1293,10 +1318,14 @@ pub struct OutTargets {
     /// Paths where nothing was: what is there afterwards was made during the
     /// run.
     new: Vec<PathBuf>,
-    pub notes: Vec<String>,
+    pub(crate) preexisting: bool,
+    pub(crate) unverified: bool,
 }
 
 impl OutTargets {
+    pub(crate) fn has_new_targets(&self) -> bool {
+        !self.new.is_empty()
+    }
     pub fn before(cwd: &Path, argv: &[String]) -> Self {
         let mut targets = Self::default();
         let mut words = argv.iter();
@@ -1318,10 +1347,8 @@ impl OutTargets {
                         targets.new.push(path);
                     }
                 }
-                _ => targets.notes.push(not_registered(
-                    &path,
-                    "it existed before the run, so veil cannot tell what the tool wrote",
-                )),
+                Ok(_) => targets.preexisting = true,
+                Err(_) => targets.unverified = true,
             }
         }
         targets
@@ -1341,7 +1368,7 @@ impl OutTargets {
 #[derive(Debug, Default)]
 pub struct Written {
     pub files: Vec<(PathBuf, Vec<u8>)>,
-    pub notes: Vec<String>,
+    pub(crate) unverified: bool,
     bytes: u64,
 }
 
@@ -1352,8 +1379,8 @@ impl Written {
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    self.notes.push(not_registered(&path, &error.to_string()));
+                Err(_) => {
+                    self.unverified = true;
                     continue;
                 }
             };
@@ -1365,21 +1392,18 @@ impl Written {
                         children.sort_by(|a, b| b.cmp(a));
                         stack.extend(children);
                     }
-                    Err(error) => self.notes.push(not_registered(&path, &error.to_string())),
+                    Err(_) => self.unverified = true,
                 }
                 continue;
             }
             self.bytes = self.bytes.saturating_add(metadata.len());
             if self.files.len() >= MAX_OUTPUT_FILES || self.bytes > MAX_OUTPUT_BYTES {
-                self.notes.push(not_registered(
-                    target,
-                    "veil registers at most 256 files and 64 MiB from one call; the rest are not",
-                ));
+                self.unverified = true;
                 return;
             }
             match read_output(&path) {
                 Ok(bytes) => self.files.push((path, bytes)),
-                Err(why) => self.notes.push(not_registered(&path, &why)),
+                Err(_) => self.unverified = true,
             }
         }
     }
@@ -1399,11 +1423,6 @@ fn read_output(path: &Path) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     Ok(bytes)
-}
-
-/// What `veil exec` says about content it did not register.
-pub fn not_registered(what: &Path, why: &str) -> String {
-    format!("not registered as derived: {}: {why}", what.display())
 }
 
 /// `veil derived list`: every record in the registry and whether its MAC holds.

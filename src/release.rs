@@ -72,29 +72,27 @@ pub(crate) fn prepare(
         Ok(true)
     })?;
     let views = candidates.len();
-    let mut notes = targets.notes.clone();
-    let written = targets.written();
+    let mut notes = Vec::new();
+    if targets.preexisting {
+        notes.push("file_preexisting".to_owned());
+    }
+    let mut unverified = targets.unverified;
+    let mut withheld = false;
     if matches!(exit_code, 0 | 1) {
-        notes.extend(written.notes);
-        for (path, bytes) in written.files {
-            let refusal = if bytes.is_empty() {
-                Some("it is empty")
-            } else {
-                match screen(scanner, &bytes) {
-                    Ok(()) => None,
-                    Err(Failure::Hit(_)) => Some("a detector flagged it"),
-                    Err(Failure::InvalidText) => Some("it is not text"),
-                    Err(_) => Some("it is larger than the detectors read"),
-                }
-            };
-            if let Some(reason) = refusal {
-                notes.push(crate::derived::not_registered(&path, reason));
+        let written = targets.written();
+        unverified |= written.unverified;
+        for (_, bytes) in written.files {
+            if bytes.is_empty() || screen(scanner, &bytes).is_err() {
+                withheld = true;
             } else {
                 candidates.push(candidate(&bytes));
             }
         }
-    } else if !written.files.is_empty() {
-        notes.push("not registered as derived: tool exit".to_owned());
+    } else if targets.has_new_targets() {
+        notes.push("file_exit".to_owned());
+    }
+    if unverified {
+        notes.push("file_unverified".to_owned());
     }
     let copied = sources.compare(registry, session, &mut candidates)?;
     if copied.iter().any(|&i| i < views) {
@@ -103,13 +101,13 @@ pub(crate) fn prepare(
     let mut files = Vec::new();
     for (i, candidate) in candidates.into_iter().enumerate() {
         if copied.contains(&i) {
-            notes.push(
-                "not registered as derived: it copies or repeats text of a protected source"
-                    .to_owned(),
-            );
+            withheld = true;
         } else if i >= views || (i == 0 && !stdout.is_empty()) {
             files.push(candidate.digest);
         }
+    }
+    if withheld {
+        notes.push("file_withheld".to_owned());
     }
     Ok(Prepared { files, notes })
 }

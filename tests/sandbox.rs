@@ -947,6 +947,58 @@ fn a_caller_gone_before_its_turn_has_its_request_read() {
     assert_eq!(broker.audited_reasons(), ["broker_malformed_request"; 3]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_disconnect_preserves_only_committed_reads() {
+    let broker = Broker::start(ONE_ROW);
+    let registry = veil::derived::Registry::from_home(&broker.home);
+    let report = broker.root.join("report.json");
+    fs::write(&report, "{\"rows\":1}\n").unwrap();
+    let mut partial = broker.connect();
+    partial.write_all(b"{\"tool\":\"shape\",").unwrap();
+    drop(partial);
+    let response = whole_answer(broker.send("{}"), "barrier after incomplete request");
+    assert!(response.contains("broker_malformed_request"));
+    assert_eq!(
+        registry.lookup(&report, Some("broker-waits")),
+        veil::derived::Lookup::NotRegistered
+    );
+
+    let client = broker.send(&broker.shape_request());
+    let due = Instant::now() + ANSWER_DUE;
+    while !registry.path().exists() {
+        assert!(Instant::now() < due);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(client);
+    let response = whole_answer(broker.send("{}"), "barrier after disconnect");
+    assert!(response.contains("broker_malformed_request"));
+    let reopened = veil::derived::Registry::from_home(&broker.home);
+    assert!(matches!(
+        reopened.lookup(&report, Some("broker-waits")),
+        veil::derived::Lookup::Derived(_)
+    ));
+    assert_eq!(
+        reopened.lookup(&report, Some("different")),
+        veil::derived::Lookup::OtherSession
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_registry_failure_returns_only_a_code() {
+    let broker = Broker::start(ONE_ROW);
+    fs::create_dir_all(broker.home.join(".cmdrvl/state/veil/derived.jsonl")).unwrap();
+    let answer = whole_answer(broker.send(&broker.shape_request()), "registry failure");
+    assert!(
+        answer.contains("broker_derived_registry_failed"),
+        "{answer}"
+    );
+    assert!(!answer.contains("stream"));
+    assert!(!answer.contains("note"));
+    assert!(!answer.contains("rows"));
+}
+
 /// An answer longer than the socket holds waits for its caller to take it. One
 /// that does not must not hold the broker, and one that takes it slowly gets all
 /// of it.
@@ -1011,6 +1063,12 @@ fn a_held_audit_lock_stops_neither_the_broker_nor_the_hook() {
     let answer = whole_answer(broker.send(&broker.shape_request()), "a call");
     assert!(answer.contains("broker_audit_failed"), "{answer}");
     assert!(!answer.contains("\"stream\""), "{answer}");
+    assert!(
+        !broker
+            .home
+            .join(".cmdrvl/state/veil/derived.jsonl")
+            .exists()
+    );
 
     let payload = serde_json::json!({
         "session_id": "held-lock",
