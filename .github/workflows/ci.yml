@@ -34,6 +34,9 @@ jobs:
       - name: Run tests
         run: cargo test
 
+      - name: Verify local runner session and Linux peer identity
+        run: cargo test --locked --features local-runner --lib runner::session -- --test-threads=1
+
       - name: Run fixed-seed label and enforcement properties
         env:
           PROPTEST_CASES: 512

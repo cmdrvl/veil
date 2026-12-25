@@ -60,6 +60,21 @@ impl Channels {
         Ok(())
     }
 
+    pub fn receive(
+        &self,
+        socket: &mut UnixStream,
+        listener: Role,
+        session: &Session,
+    ) -> Result<Request, Error> {
+        self.authenticate(socket, listener)?;
+        if session.closed || self.recipient != session.authority.recipient {
+            return Err(Error::Denied);
+        }
+        let request: Request = read_frame(socket)?;
+        request.check_role(listener)?;
+        Ok(request)
+    }
+
     pub fn verify_service(&self, socket: &UnixStream) -> Result<(), Error> {
         if self.operator == self.recipient
             || self.operator == self.service
@@ -420,6 +435,11 @@ impl Session {
         Ok(pin)
     }
 
+    pub fn deliver<T>(&self, authority: &Authority, pin: &Pinned, buffered: T) -> Result<T, Error> {
+        self.release(authority, pin)?;
+        Ok(buffered)
+    }
+
     pub fn release(&self, authority: &Authority, pin: &Pinned) -> Result<(), Error> {
         self.authorize(authority)?;
         let entry = &self.scripts[self.position(&pin.handle)?];
@@ -635,6 +655,67 @@ mod tests {
             assert_eq!(request.check_role(Role::Recipient).is_ok(), n <= MAX_SCRIPT);
         }
         assert!(decode::<Request>(b"\xff").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listener_binds_the_recipient_to_its_session_and_withholds_revoked_output() {
+        let dir = directory();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("recipient.sock")).unwrap();
+        let mut client = UnixStream::connect(dir.join("recipient.sock")).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let uid = peer(&server).unwrap().unwrap();
+        let channels = Channels {
+            operator: uid.wrapping_add(1),
+            recipient: uid,
+            service: uid.wrapping_add(2),
+        };
+        let mut auth = authority();
+        auth.recipient = uid;
+        let mut session = Session::new(auth.clone()).unwrap();
+        let root = File::open(&dir).unwrap();
+        let bytes = b"echo approved";
+        fs::write(dir.join("public.sh"), bytes).unwrap();
+        let script = session
+            .load(
+                &auth,
+                &root,
+                Path::new("public.sh"),
+                blake3::hash(bytes).as_bytes(),
+                None,
+            )
+            .unwrap();
+        write_frame(
+            &mut client,
+            &Request::RunV1 {
+                script: script.clone(),
+                input: None,
+            },
+        )
+        .unwrap();
+        let mut other = auth.clone();
+        other.recipient = uid.wrapping_add(3);
+        assert!(matches!(
+            channels.receive(&mut server, Role::Recipient, &Session::new(other).unwrap()),
+            Err(Error::Denied)
+        ));
+        let Request::RunV1 { script, .. } = channels
+            .receive(&mut server, Role::Recipient, &session)
+            .unwrap()
+        else {
+            panic!("expected run request")
+        };
+        let pin = session.pin(&auth, &script).unwrap();
+        assert_eq!(pin.bytes(), bytes);
+        assert_eq!(
+            session.deliver(&auth, &pin, b"approved".to_vec()).unwrap(),
+            b"approved"
+        );
+        session.revoke(&auth, &script).unwrap();
+        assert_eq!(
+            session.deliver(&auth, &pin, b"buffered".to_vec()),
+            Err(Error::Stale)
+        );
     }
 
     #[cfg(target_os = "linux")]
