@@ -402,6 +402,15 @@ fn open_host(
         .mode(0o600)
         .open(config.directory.join("audit.jsonl"))
         .map_err(|_| Error::Unavailable)?;
+    // Reserve blocks ahead of the first append, keeping the logical file
+    // empty. A failed reservation must fail startup before accepting work.
+    rustix::fs::fallocate(
+        &audit,
+        rustix::fs::FallocateFlags::KEEP_SIZE,
+        0,
+        1024 * 1024,
+    )
+    .map_err(|_| Error::AuditFailed)?;
     Ok(Host {
         session: Mutex::new(Session::new(authority.clone())?),
         lease,

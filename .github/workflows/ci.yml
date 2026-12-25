@@ -135,7 +135,8 @@ jobs:
           set -euo pipefail
           cargo bench --locked --features local-runner --bench local_execution --no-run --message-format=json | jq -r 'select(.target.name=="local_execution" and .executable!=null) | .executable' > "$RUNNER_TEMP/bench-bin"
           runner_status=0
-          sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE=/var/lib/veil-image VEIL_TEST_CGROUP=/sys/fs/cgroup/veil-ci /usr/bin/time -f 'peak_rss_kib=%M' "$(cat "$RUNNER_TEMP/bench-bin")" runner || runner_status=$?
+          # Keep the parent and its workers on the same CPU for both variants.
+          sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE=/var/lib/veil-image VEIL_TEST_CGROUP=/sys/fs/cgroup/veil-ci taskset --cpu-list 1 /usr/bin/time -f 'peak_rss_kib=%M' "$(cat "$RUNNER_TEMP/bench-bin")" runner || runner_status=$?
           cargo bench --locked --bench boundary_detectors_latency
           exit "$runner_status"
 
