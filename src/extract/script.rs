@@ -27,8 +27,8 @@
 //! [`SCRIPT_LIMIT`], or the 17th script of one command, is not read: it is denied
 //! where a protected path is in reach, and allowed with a record where none is.
 
+use super::probes as fs;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -65,7 +65,7 @@ pub(super) struct Scripts {
     read: usize,
     bytes: u64,
     written: Written,
-    budget: std::rc::Rc<super::decompose::FileBudget>,
+    pub(super) budget: std::rc::Rc<super::decompose::FileBudget>,
 }
 
 impl Scripts {
@@ -375,19 +375,7 @@ fn shell_commands(
             continue;
         }
         let inner_cwd = inner.cwd.as_deref().unwrap_or(cwd);
-        // Reserve the resolution work before projection, including failed lookups.
-        // Each operand can be examined as an argument, a reader path and a write.
-        let operands = inner.argv.len().saturating_sub(1);
-        if !inner.is_opaque() && !scripts.budget.probes(operands.saturating_mul(3)) {
-            let mut found = command_extraction(&SimpleCommand::opaque(), cwd, false);
-            found.origin = Origin::Script;
-            found.script = Some(source.clone());
-            found.shell_stop = Some(super::decompose::ShellStop::new(
-                super::decompose::Stop::Probes,
-                "",
-                None,
-            ));
-            out.push(found);
+        if scripts.budget.probes_exhausted() {
             break;
         }
         let mut found = command_extraction(&inner, inner_cwd, false);
@@ -1078,7 +1066,7 @@ fn shebang_program(path: &Path) -> Option<String> {
         return None;
     }
     let mut head = [0u8; 256];
-    let length = File::open(path).ok()?.read(&mut head).ok()?;
+    let length = fs::open(path).ok()?.read(&mut head).ok()?;
     let first_line = head[..length]
         .strip_prefix(b"#!")?
         .split(|byte| *byte == b'\n')
@@ -1202,7 +1190,7 @@ fn read_file(
         return (path, Contents::Unread(beyond_followed()));
     }
 
-    let Ok(file) = File::open(&path) else {
+    let Ok(file) = fs::open(&path) else {
         return (path, Contents::Nothing);
     };
     let mut buffer = Vec::new();
@@ -1896,6 +1884,7 @@ fn join_two(left: &str, right: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::extract::decompose_in;
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;

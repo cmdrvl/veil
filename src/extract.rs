@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
+use probes as fs;
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -15,6 +15,7 @@ mod exec;
 mod expand;
 mod jq;
 mod lookup;
+mod probes;
 mod redirect;
 mod script;
 mod sed;
@@ -253,7 +254,17 @@ pub fn extract_bash_commands(command: &str, cwd: &Path) -> Vec<CommandExtraction
         }
         commands.push(found);
         // An interpreter run on a script file: what is in the file is read too.
-        script::inspect(&simple, cwd, &env, 0, &mut scripts, &mut commands);
+        let budget = scripts.budget.clone();
+        probes::within(budget.clone(), || {
+            script::inspect(&simple, cwd, &env, 0, &mut scripts, &mut commands);
+        });
+        if budget.probes_exhausted() {
+            let mut tail = command_extraction(&SimpleCommand::opaque(), cwd, false);
+            tail.origin = Origin::Script;
+            tail.shell_stop = Some(decompose::ShellStop::new(decompose::Stop::Probes, "", None));
+            commands.push(tail);
+            break;
+        }
     }
 
     // what the string changes, the scripts it runs inherit
@@ -1170,13 +1181,14 @@ fn normalize_path(raw_path: &str, cwd: &Path) -> Option<PathBuf> {
 
 fn normalize_candidates(paths: Vec<String>, cwd: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
 
     for path in paths {
         let Some(candidate) = normalize_path(&path, cwd) else {
             continue;
         };
 
-        if !candidates.contains(&candidate) {
+        if seen.insert(candidate.clone()) {
             candidates.push(candidate);
         }
     }
@@ -2291,7 +2303,7 @@ fn is_shell_assignment(token: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::fs::File;
+    use std::fs::{self, File};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[cfg(unix)]

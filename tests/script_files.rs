@@ -542,6 +542,48 @@ fn shell_tail_policy_is_independent_of_a_known_read() {
 }
 
 #[test]
+fn work_exhaustion_keeps_a_protected_prefix_even_when_dynamic_text_is_allowed() {
+    for mode in ["allow", "warn", "deny"] {
+        let repo = repo_with(
+            mode,
+            &format!("default = \"deny\"\ndynamic_args = \"{mode}\""),
+        );
+        let expensive = format!("a={}\necho {}\n", "x".repeat(8192), "$a".repeat(2048));
+        repo.write("work.sh", &format!("cat {HOLDINGS}\n{expensive}"));
+        assert!(
+            assert_denied(&repo, "bash work.sh")
+                .reason()
+                .contains("direct read")
+        );
+        repo.write("work.sh", &expensive);
+        let verdict = call(&repo, "bash work.sh");
+        assert_eq!(verdict.denied(), mode == "deny");
+        if mode == "deny" {
+            assert!(verdict.reason().contains("script_work_bytes"));
+        }
+    }
+}
+
+#[test]
+fn heredoc_paths_and_nested_files_spend_real_probes() {
+    let repo = repo("probe");
+    let mut body = String::from("python3 <<'END'\n");
+    for n in 0..8500 {
+        body.push_str(&format!("open('x{n}')\n"));
+    }
+    body.push_str("END\n");
+    repo.write("child.sh", &body);
+    repo.write("parent.sh", "bash child.sh\nbash child.sh\n");
+    assert_allowed(&repo, "bash child.sh");
+    let verdict = assert_denied(&repo, "bash parent.sh");
+    assert!(
+        verdict.reason().contains("script_probes"),
+        "{}",
+        verdict.reason()
+    );
+}
+
+#[test]
 fn shell_file_locations_follow_source_lines_not_command_count() {
     let repo = repo("spans");
     let prefix = "#!/bin/sh\n# setup\n".to_owned() + &"echo a; echo b\n".repeat(512);

@@ -13,7 +13,7 @@
 //! `deno` are not installed here or were not run, so those tables are from
 //! their documentation and unchecked.
 
-use std::fs;
+use super::probes as fs;
 use std::path::Path;
 
 use super::decompose::{
@@ -1022,7 +1022,7 @@ fn set_directory(command: &mut SimpleCommand, target: &str) {
     };
 
     match fs::canonicalize(&candidate) {
-        Ok(path) if path.is_dir() => {
+        Ok(path) if fs::metadata(&path).is_ok_and(|m| m.is_dir()) => {
             command.cwd = Some(path);
             command.cwd_unresolved = false;
         }

@@ -21,8 +21,8 @@
 //! cannot hide a reader after them from the first 64 segments, but it does hide
 //! one past them, which is why the stance treats an opaque command as unknown.
 
+use super::probes as fs;
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::expand::{self, Redirection, Vars, Word};
@@ -109,6 +109,7 @@ pub(super) struct FileBudget {
     segments: std::cell::Cell<usize>,
     bytes: std::cell::Cell<usize>,
     probes: std::cell::Cell<usize>,
+    probes_exhausted: std::cell::Cell<bool>,
     exhausted: std::cell::Cell<Option<Stop>>,
 }
 
@@ -137,7 +138,16 @@ impl FileBudget {
     }
 
     pub(super) fn probes(&self, amount: usize) -> bool {
-        self.charge(&self.probes, amount, PROBES, Stop::Probes)
+        if self.probes_exhausted.get() {
+            return false;
+        }
+        let granted = self.charge(&self.probes, amount, PROBES, Stop::Probes);
+        self.probes_exhausted.set(!granted);
+        granted
+    }
+
+    pub(super) fn probes_exhausted(&self) -> bool {
+        self.probes_exhausted.get()
     }
 
     pub(super) fn exhausted(&self) -> Option<Stop> {
@@ -462,27 +472,22 @@ pub(super) fn decompose_bounded(
     if let Some(cause) = run.budget.as_ref().and_then(|b| b.exhausted()) {
         run.stop.get_or_insert(ShellStop::new(cause, "", None));
     }
-    if run.failed {
+    if run.failed && run.budget.as_ref().is_none_or(|b| b.exhausted().is_none()) {
         return (
             vec![SimpleCommand::opaque()],
             run.stop.or(Some(ShellStop::new(Stop::Syntax, "", None))),
         );
     }
     let assignments = run.assigned.iter().map(String::len).sum::<usize>();
-    let paths = run
-        .assigned
-        .iter()
-        .map(|v| v.split_whitespace().count())
-        .sum::<usize>();
     for simple in &mut commands {
+        simple.lookup_changed = run.lookup_changed;
         if let Some(budget) = &run.budget
-            && (!budget.bytes(assignments) || !budget.probes(paths))
+            && !budget.bytes(assignments)
         {
             run.truncated = true;
             break;
         }
         simple.assigned = run.assigned.clone();
-        simple.lookup_changed = run.lookup_changed;
     }
     if let Some(cause) = run.budget.as_ref().and_then(|b| b.exhausted()) {
         run.truncated = true;
@@ -631,7 +636,7 @@ fn script_body(
             return;
         }
         if let Some(budget) = &run.budget
-            && (!budget.bytes(segment.text.len()) || !budget.probes(1))
+            && !budget.bytes(segment.text.len())
         {
             run.truncated = true;
             run.stop.get_or_insert_with(|| {
@@ -939,7 +944,7 @@ fn shell_directory_after(
     };
 
     match fs::canonicalize(&candidate) {
-        Ok(path) if path.is_dir() => Some(CwdState {
+        Ok(path) if fs::metadata(&path).is_ok_and(|m| m.is_dir()) => Some(CwdState {
             path: Some(path),
             unresolved: false,
         }),

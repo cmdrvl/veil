@@ -7,7 +7,7 @@
 //! name a file counts: naming a config to a program veil does not know is
 //! enough.
 
-use std::fs;
+use super::probes as fs;
 use std::path::{Path, PathBuf};
 
 /// How far a path a command may write has to be followed.

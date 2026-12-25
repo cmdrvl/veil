@@ -172,7 +172,7 @@ fn key(path: &Path) -> String {
     let text = path.to_string_lossy();
     let normal = lexical_path(&text, Path::new("/")).unwrap_or_else(|| path.to_path_buf());
     let resolved = match (normal.parent(), normal.file_name()) {
-        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+        (Some(parent), Some(name)) => super::probes::canonicalize(parent)
             .map(|parent| parent.join(name))
             .unwrap_or_else(|_| normal.clone()),
         _ => normal,
