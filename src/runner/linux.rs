@@ -252,10 +252,7 @@ fn capture(child: &mut Child, group: &Path, cancelled: &AtomicBool) -> Result<Ou
                     if matches!(
                         error.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    ()
-                }
+                    ) => {}
                 Err(_) => return Err(Error::Failed),
             }
         }
