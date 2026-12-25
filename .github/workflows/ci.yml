@@ -108,7 +108,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y bubblewrap
-          image="/run/veil-image"
+          image="/opt/veil-image"
           group="/sys/fs/cgroup/veil-ci"
           sudo mkdir -p "$image/bin" "$image/work" "$image/job" "$group"
           sudo install -m 0555 /bin/bash "$image/bin/bash"
