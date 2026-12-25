@@ -46,11 +46,12 @@ fn trusted_directory(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_image(image: &Path) -> Result<(), Error> {
+pub fn image_digest(image: &Path) -> Result<[u8; 32], Error> {
     for parent in image.ancestors() {
         trusted_directory(parent)?;
     }
     let mut pending = vec![image.to_owned()];
+    let mut files = Vec::new();
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(dir).map_err(|_| Error::Unavailable)? {
             let path = entry.map_err(|_| Error::Unavailable)?.path();
@@ -59,10 +60,27 @@ fn validate_image(image: &Path) -> Result<(), Error> {
                 pending.push(path);
             } else {
                 regular_owned(&path)?;
+                files.push(path);
             }
         }
     }
-    regular_owned(&image.join("bin/bash"))
+    regular_owned(&image.join("bin/bash"))?;
+    files.sort();
+    let mut digest = blake3::Hasher::new();
+    for file in files {
+        let name = file
+            .strip_prefix(image)
+            .map_err(|_| Error::Unavailable)?
+            .as_os_str()
+            .as_encoded_bytes();
+        digest.update(&(name.len() as u64).to_be_bytes());
+        digest.update(name);
+        let mut source = File::open(file).map_err(|_| Error::Unavailable)?;
+        let mut content = blake3::Hasher::new();
+        std::io::copy(&mut source, &mut content).map_err(|_| Error::Unavailable)?;
+        digest.update(content.finalize().as_bytes());
+    }
+    Ok(*digest.finalize().as_bytes())
 }
 
 fn control(path: &Path, key: &str, value: &str) -> Result<(), Error> {
@@ -98,7 +116,12 @@ fn clear(group: &Path) -> Result<(), Error> {
 impl Backend {
     /// The host pre-provisions a private cgroup subtree and a read-only image.
     /// The image inventory and executable digests are trusted configuration.
-    pub fn open(image: &Path, root: &Path, bwrap_digest: &[u8; 32]) -> Result<Self, Error> {
+    pub fn open(
+        image: &Path,
+        root: &Path,
+        bwrap_digest: &[u8; 32],
+        runtime: &[u8; 32],
+    ) -> Result<Self, Error> {
         let binary = Path::new(BWRAP);
         regular_owned(binary)?;
         if blake3::hash(&fs::read(binary).map_err(|_| Error::Unavailable)?).as_bytes()
@@ -126,7 +149,9 @@ impl Backend {
         }
         let lock = File::open(&root).map_err(|_| Error::Unavailable)?;
         lock.try_lock().map_err(|_| Error::Busy)?;
-        validate_image(&image)?;
+        if image_digest(&image)? != *runtime {
+            return Err(Error::Unavailable);
+        }
         // Reconcile all slots before admitting any session.
         let mut groups = Vec::new();
         for slot in 0..JOBS {

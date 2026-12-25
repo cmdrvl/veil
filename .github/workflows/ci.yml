@@ -108,7 +108,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y bubblewrap
-          image="/opt/veil-image"
+          image="/var/lib/veil-image"
           group="/sys/fs/cgroup/veil-ci"
           sudo mkdir -p "$image/bin" "$image/work" "$image/job" "$group"
           sudo install -m 0555 /bin/bash "$image/bin/bash"
@@ -118,6 +118,7 @@ jobs:
           sudo touch "$image/job/main.sh"
           echo '+memory +pids' | sudo tee "$group/cgroup.subtree_control"
           printf 'private-canary\n' > "$RUNNER_TEMP/private.txt"
+          namei -l "$image/bin/bash"
           /usr/bin/bwrap --version
           sudo /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --new-session --die-with-parent --cap-drop ALL --clearenv --setenv PATH /bin --setenv LC_ALL C --ro-bind "$image" / --size 8388608 --tmpfs /work --chdir /work -- /bin/bash --noprofile --norc -c 'printf "ready\\n"'
           sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE="$image" VEIL_TEST_CGROUP="$group" VEIL_TEST_PRIVATE="$RUNNER_TEMP/private.txt" "$(cat "$RUNNER_TEMP/test-bin")" --ignored --test-threads=1
