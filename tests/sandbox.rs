@@ -731,6 +731,14 @@ fn direct_and_socket_release_check_all_stream_views() {
         ("cat protected.txt", "broker_output_copy"),
         ("cat protected.txt >&2; exit 2", "broker_output_copy"),
         (
+            "printf MERIDIAN- >&2; printf 'VAULT-CONFIDENTIAL\\n'",
+            "broker_output_copy",
+        ),
+        (
+            "echo MERIDIAN-; echo VAULT-CONFIDENTIAL >&2",
+            "broker_output_copy",
+        ),
+        (
             "printf MERIDIAN-; printf 'VAULT-CONFIDENTIAL\\n' >&2",
             "broker_output_copy",
         ),
@@ -743,6 +751,10 @@ fn direct_and_socket_release_check_all_stream_views() {
         ("printf 'AKIAIOSFODNN7EXAMPLE'", "broker_output_denied"),
         ("printf ok", "broker_output_unverified"),
         ("head -c 16777217 /dev/zero", "broker_output_too_large"),
+        (
+            "head -c 16777216 /dev/zero; printf x >&2",
+            "broker_output_too_large",
+        ),
     ] {
         for socket in [false, true] {
             let broker = Broker::start(&format!("#!/bin/sh\n{body}\n"));
@@ -784,6 +796,50 @@ fn direct_and_socket_release_check_all_stream_views() {
                     .join(".cmdrvl/state/veil/derived.jsonl")
                     .exists()
             );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_controls_keep_the_original_channels_and_status() {
+    for (body, stdout, stderr, status) in [
+        (":", "", "", 0),
+        ("printf MERIDIAN-", "MERIDIAN-", "", 0),
+        (
+            "printf 'VAULT-CONFIDENTIAL\\n' >&2",
+            "",
+            "VAULT-CONFIDENTIAL\n",
+            0,
+        ),
+        (
+            "printf summary; printf warning >&2; exit 2",
+            "summary",
+            "warning",
+            2,
+        ),
+    ] {
+        for socket in [false, true] {
+            let broker = Broker::start(&format!("#!/bin/sh\n{body}\n"));
+            let mut command = veil(&broker.root);
+            command
+                .env("HOME", &broker.home)
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", broker.root.join("bin").display()),
+                )
+                .env("VEIL_PROTECTED", "protected.txt")
+                .args(["exec", "shape", "protected.txt"]);
+            if socket {
+                drop(broker.connect());
+                command.env("VEIL_BROKER_SOCKET", &broker.socket);
+            } else {
+                command.env_remove("VEIL_BROKER_SOCKET");
+            }
+            let result = command.output().expect("veil exec");
+            assert_eq!(result.status.code(), Some(status), "{body} socket={socket}");
+            assert_eq!(result.stdout, stdout.as_bytes());
+            assert_eq!(result.stderr, stderr.as_bytes());
         }
     }
 }
