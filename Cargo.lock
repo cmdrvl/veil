@@ -101,7 +101,7 @@ dependencies = [
 [[package]]
 name = "boundary-detectors"
 version = "0.1.0"
-source = "git+https://github.com/cmdrvl/boundary-detectors?rev=679d490964a58f2b0f0c2fbc8a51d05503143e04#679d490964a58f2b0f0c2fbc8a51d05503143e04"
+source = "git+https://github.com/cmdrvl/boundary-detectors?rev=9d03b7180b3f16ea0f36ef2c8d6ff64c5e53e690#9d03b7180b3f16ea0f36ef2c8d6ff64c5e53e690"
 dependencies = [
  "base64",
  "blake3",

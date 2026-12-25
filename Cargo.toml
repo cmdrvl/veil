@@ -26,7 +26,7 @@ required-features = ["local-runner"]
 
 [dependencies]
 blake3 = "1.8"
-boundary-detectors = { git = "https://github.com/cmdrvl/boundary-detectors", rev = "679d490964a58f2b0f0c2fbc8a51d05503143e04" }
+boundary-detectors = { git = "https://github.com/cmdrvl/boundary-detectors", rev = "9d03b7180b3f16ea0f36ef2c8d6ff64c5e53e690" }
 clap = { version = "4.5.39", features = ["derive"] }
 getrandom = { version = "=0.4.3", optional = true }
 libc = "0.2.191"
