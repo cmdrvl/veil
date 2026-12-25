@@ -16,6 +16,8 @@ pub mod protected_corpus;
 mod release;
 pub mod render;
 pub mod replay;
+#[cfg(feature = "local-runner")]
+pub mod runner;
 pub mod sandbox;
 pub mod spine;
 pub mod types;
