@@ -24,6 +24,7 @@ const JOBS: usize = 4;
 pub struct Backend {
     image: PathBuf,
     groups: Vec<PathBuf>,
+    policy: File,
     _lock: File,
 }
 
@@ -119,7 +120,12 @@ fn clear(group: &Path) -> Result<(), Error> {
 }
 
 fn finish_job(job: Job, group: &Path, result: Result<Output, Error>) -> Result<Output, Error> {
-    clear(group)?;
+    // capture has already waited for clean EOF, the leader and an empty
+    // subtree. A successful job needs no second kill of that empty group.
+    if !empty(group)? {
+        clear(group)?;
+        return Err(Error::Uncontained);
+    }
     if matches!(result, Err(Error::Uncontained)) {
         return Err(Error::Uncontained);
     }
@@ -201,6 +207,7 @@ impl Backend {
         Ok(Self {
             image,
             groups,
+            policy: sealed(&filter()?)?,
             _lock: lock,
         })
     }
@@ -259,7 +266,6 @@ impl Backend {
         }
         let start = Instant::now();
         let script = sealed(script)?;
-        let policy = sealed(&filter()?)?;
         let input = sealed(input)?;
         let mut command = Command::new("/bin/sh");
         command.env_clear()
@@ -268,7 +274,7 @@ impl Backend {
             .arg("veil-launch")
             .arg(group.join("cgroup.procs"))
             .arg(descriptor(&script))
-            .arg(descriptor(&policy))
+            .arg(descriptor(&self.policy))
             .arg(BWRAP)
             .args(["--unshare-all", "--unshare-user", "--disable-userns", "--new-session", "--die-with-parent",
                 "--cap-drop", "ALL", "--clearenv", "--setenv", "PATH", "/bin", "--setenv", "LC_ALL", "C",
