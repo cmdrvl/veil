@@ -69,16 +69,17 @@ mod native {
         }
     }
 
-    fn start(dir: &Path) -> Service {
+    fn start(dir: &Path, other: &Path) -> Service {
         let service = Service(
             Command::new(env!("CARGO_BIN_EXE_veil-runner"))
                 .arg("serve")
                 .arg(dir.join("policy.json"))
+                .arg(other.join("policy.json"))
                 .env_clear()
                 .spawn()
                 .unwrap(),
         );
-        wait_for(|| dir.join("recipient.sock").exists());
+        wait_for(|| dir.join("recipient.sock").exists() && other.join("recipient.sock").exists());
         service
     }
 
@@ -213,7 +214,14 @@ sys.stdout.buffer.write(response[4:])
     #[ignore = "requires isolated, provisioned Linux cgroups and distinct host identities"]
     fn authenticated_shell_and_service() {
         let (dir, group) = fixture();
-        let mut service = start(&dir);
+        let other = dir.join("second");
+        fs::create_dir(&other).unwrap();
+        let mut policy: Value =
+            serde_json::from_slice(&fs::read(dir.join("policy.json")).unwrap()).unwrap();
+        policy["directory"] = json!(other);
+        policy["project"] = json!("second");
+        fs::write(other.join("policy.json"), policy.to_string()).unwrap();
+        let mut service = start(&dir, &other);
         let literal = stage(&dir, &format!("{}printf 'public\\n'", ":\n".repeat(300)));
         for _ in 0..2 {
             let output = request(&dir, run(&literal, None));
@@ -221,6 +229,8 @@ sys.stdout.buffer.write(response[4:])
             assert_eq!(output.stdout, b"public\n");
             assert!(output.stderr.is_empty());
         }
+        denied(request(&other, run(&literal, None)), "run_stale");
+        let second = stage(&other, "printf second");
         let loaded = control(&dir, json!({"op":"load","snapshot":"report"}));
         let report = loaded["script"].as_str().unwrap();
         let now = || {
@@ -283,17 +293,28 @@ sys.stdout.buffer.write(response[4:])
             .map(|_| client(&dir, run(&busy, None)))
             .collect::<Vec<_>>();
         wait_for(|| active(&group) == 4);
-        denied(request(&dir, run(&literal, None)), "run_busy");
+        denied(request(&other, run(&second, None)), "run_busy");
         for process in &mut jobs {
             process.kill().unwrap();
             process.wait().unwrap();
         }
         wait_for(|| active(&group) == 0);
         assert!(request(&dir, run(&literal, None)).status.success());
+        let second_lock = fs::File::open(other.join("audit.jsonl")).unwrap();
+        second_lock.lock().unwrap();
+        let in_flight = client(&other, run(&second, None));
+        std::thread::sleep(Duration::from_millis(120));
+        policy["generation"] = json!(2);
+        fs::write(other.join("policy.json"), policy.to_string()).unwrap();
+        second_lock.unlock().unwrap();
+        denied(in_flight.wait_with_output().unwrap(), "run_denied");
+        denied(request(&other, run(&second, None)), "run_denied");
         let pending = client(&dir, run(&busy, None));
         wait_for(|| active(&group) == 1);
-        let children =
-            fs::read_to_string(format!("/proc/{0}/task/{0}/children", service.0.id())).unwrap();
+        let children = fs::read_dir(format!("/proc/{}/task", service.0.id()))
+            .unwrap()
+            .filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("children")).ok())
+            .collect::<String>();
         let pid = children
             .split_whitespace()
             .next()
@@ -306,8 +327,9 @@ sys.stdout.buffer.write(response[4:])
         )
         .unwrap();
         let lost = pending.wait_with_output().unwrap();
-        assert!(lost.stdout.is_empty() && !lost.status.success());
+        denied(lost, "run_cancelled");
         wait_for(|| active(&group) == 0);
+        service.0.kill().unwrap();
         assert!(!service.0.wait().unwrap().success());
         let log = fs::read_to_string(audit).unwrap();
         assert!(

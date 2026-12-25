@@ -36,7 +36,7 @@ fn main() {
     let result = match args.as_slice() {
         [command] if command == "request" => client(),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        [command, config] if command == "serve" => veil::runner::service::serve(Path::new(config)),
+        [command, configs @ ..] if command == "serve" => veil::runner::service::serve(configs),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         [command] if command == "intake" => veil::runner::supervisor::intake(),
         _ => Err(Error::Unavailable),

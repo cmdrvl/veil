@@ -18,7 +18,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -91,7 +91,9 @@ struct Host {
     root: File,
     authority: Authority,
     channels: Channels,
-    backend: Backend,
+    backend: Arc<Backend>,
+    policy: PathBuf,
+    policy_digest: blake3::Hash,
     lease: Lease,
     session: Mutex<Session>,
     scanner: BrokerOutputScanner,
@@ -104,7 +106,13 @@ impl Host {
         if self.stopped.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        self.session.lock().map_err(|_| Error::Denied)
+        let mut state = self.session.lock().map_err(|_| Error::Denied)?;
+        if !read_policy(&self.policy).is_ok_and(|bytes| blake3::hash(&bytes) == self.policy_digest)
+        {
+            state.close();
+            return Err(Error::Denied);
+        }
+        Ok(state)
     }
 
     fn audit(&self, outcome: &str, start: Instant) -> Result<(), Error> {
@@ -294,10 +302,7 @@ impl Host {
     }
 }
 
-pub fn serve(path: &Path) -> Result<(), Error> {
-    if !rustix::process::geteuid().is_root() {
-        return Err(Error::Denied);
-    }
+fn read_policy(path: &Path) -> Result<Vec<u8>, Error> {
     trusted(path, false)?;
     let mut bytes = Vec::new();
     File::open(path)
@@ -308,9 +313,22 @@ pub fn serve(path: &Path) -> Result<(), Error> {
     if bytes.len() > 65536 {
         return Err(Error::Unavailable);
     }
+    Ok(bytes)
+}
+
+fn config(path: &Path) -> Result<(PathBuf, blake3::Hash, Config), Error> {
+    let bytes = read_policy(path)?;
     let config: Config = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
     trusted(&config.directory, true)?;
     trusted(&config.inventory, true)?;
+    Ok((path.to_owned(), blake3::hash(&bytes), config))
+}
+
+fn start(
+    (policy, policy_digest, config): (PathBuf, blake3::Hash, Config),
+    backend: Arc<Backend>,
+    supervisor: &Supervisor,
+) -> Result<(Host, Intake), Error> {
     let channels = Channels {
         operator: config.operator,
         recipient: config.recipient,
@@ -323,12 +341,7 @@ pub fn serve(path: &Path) -> Result<(), Error> {
         generation: config.generation,
         runtime: digest(&config.runtime)?,
     };
-    let backend = Backend::open(
-        &config.image,
-        &config.cgroup,
-        &digest(&config.bwrap)?,
-        &authority.runtime,
-    )?;
+    let lease = supervisor.session()?;
     let root = File::open(&config.inventory).map_err(|_| Error::Unavailable)?;
     let audit = OpenOptions::new()
         .append(true)
@@ -338,7 +351,9 @@ pub fn serve(path: &Path) -> Result<(), Error> {
         .map_err(|_| Error::Unavailable)?;
     let host = Host {
         session: Mutex::new(Session::new(authority.clone())?),
-        lease: Supervisor::default().session()?,
+        lease,
+        policy,
+        policy_digest,
         config,
         authority,
         root,
@@ -350,5 +365,48 @@ pub fn serve(path: &Path) -> Result<(), Error> {
     };
     let operator = listener(&host.config.directory.join("operator.sock"))?;
     let recipient = listener(&host.config.directory.join("recipient.sock"))?;
-    host.supervise(Intake::start(operator, recipient)?)
+    Ok((host, Intake::start(operator, recipient)?))
+}
+
+pub fn serve(paths: &[std::ffi::OsString]) -> Result<(), Error> {
+    if !rustix::process::geteuid().is_root() {
+        return Err(Error::Denied);
+    }
+    if paths.is_empty() || paths.len() > 16 {
+        return Err(Error::Invalid);
+    }
+    let configs = paths
+        .iter()
+        .map(|path| config(Path::new(path)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = &configs[0].2;
+    if configs.iter().any(|(_, _, item)| {
+        item.cgroup != first.cgroup
+            || item.image != first.image
+            || item.bwrap != first.bwrap
+            || item.runtime != first.runtime
+    }) {
+        return Err(Error::Unavailable);
+    }
+    let backend = Arc::new(Backend::open(
+        &first.image,
+        &first.cgroup,
+        &digest(&first.bwrap)?,
+        &digest(&first.runtime)?,
+    )?);
+    let supervisor = Supervisor::default();
+    let mut services = Vec::new();
+    for config in configs {
+        services.push(start(config, backend.clone(), &supervisor)?);
+    }
+    std::thread::scope(|scope| {
+        let sessions = services
+            .into_iter()
+            .map(|(host, intake)| scope.spawn(move || host.supervise(intake)))
+            .collect::<Vec<_>>();
+        for session in sessions {
+            session.join().map_err(|_| Error::Uncontained)??;
+        }
+        Ok(())
+    })
 }
