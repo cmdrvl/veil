@@ -524,7 +524,12 @@ impl Benchmark {
                 Ok(times)
             }
             (Ok(n), Ok(()), Response::Result { stdout, stderr })
-                if stdout.len() == n && stdout.bytes().all(|b| b == b' ') && stderr.is_empty() =>
+                if stdout.len() == n
+                    && stderr.is_empty()
+                    && (n == 0
+                        || stdout
+                            .strip_suffix("Rows: 42")
+                            .is_some_and(|padding| padding.bytes().all(|b| b == b' '))) =>
             {
                 Ok(times)
             }

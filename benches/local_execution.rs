@@ -147,7 +147,7 @@ mod runner {
                 );
                 let command = match output {
                     Some(0) => ":".to_owned(),
-                    Some(n) => format!("printf '%*s' {n} x"),
+                    Some(n) => format!("printf '%*s' {n} \"Rows: $n\""),
                     None => "printf AKIAIOSFOD; printf NN7EXAMPLE >&2".to_owned(),
                 };
                 let mut script = format!(
