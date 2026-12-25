@@ -161,6 +161,8 @@ impl Backend {
             }
             clear(&group)?;
             control(&group, "memory.max", "134217728")?;
+            control(&group, "memory.swap.max", "0")?;
+            control(&group, "memory.oom.group", "1")?;
             control(&group, "pids.max", "32")?;
             groups.push(group);
         }

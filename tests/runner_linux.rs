@@ -111,7 +111,15 @@ fn native_worker_is_confined_and_reaped() {
     assert!(run("for ((i=0;i<40;i++)); do (while :; do :; done) & done; wait").is_err());
     assert!(events("pids.events", "max ") > before);
     let before = events("memory.events", "oom_kill ");
-    assert!(run("printf -v large '%*s' 268435456 x").is_err());
+    let memory = run(
+        "printf -v block '%*s' 2097152 x || exit 1; for ((i=0;i<128;i++)); do data[i]=$block; done",
+    );
+    assert!(memory.is_err(), "worker exceeded the memory cap");
+    eprintln!(
+        "memory pressure outcome {:?} events {}",
+        memory.err(),
+        fs::read_to_string(group.join("memory.events")).unwrap()
+    );
     assert!(events("memory.events", "oom_kill ") > before);
     assert_eq!(run("echo recovered").unwrap().stdout, b"recovered\n");
     let populated = || {
