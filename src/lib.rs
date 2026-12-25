@@ -1023,7 +1023,12 @@ fn dynamic_outcome(
         .map(|word| readable(command_basename(word)))
         .unwrap_or_default();
     let (label, what) = match command.unresolved.first() {
-        _ if command.opaque => (UNANALYSABLE_LABEL.to_owned(), String::new()),
+        _ if command.opaque => (
+            UNANALYSABLE_LABEL.to_owned(),
+            command
+                .shell_stop
+                .map_or_else(String::new, |stop| stop.reason()),
+        ),
         Some(word) if word.as_str().eq(STDIN_ARGUMENTS) => (
             "<arguments read from standard input>".to_owned(),
             "the names it reads from standard input".to_owned(),

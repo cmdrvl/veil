@@ -128,6 +128,7 @@ pub struct CommandExtraction {
     /// The command could not be analysed at all: unbalanced quotes, or more
     /// segments or nesting than veil follows (bd-2mi).
     pub opaque: bool,
+    pub shell_stop: Option<decompose::ShellStop>,
     /// The command is one that reads or ships the files it is given, or its
     /// program is itself unresolved: an unresolved argument is blocked even
     /// when nothing protected is in play. Any other command is blocked only
@@ -206,6 +207,7 @@ impl CommandExtraction {
             unresolved: Vec::new(),
             cwd_unresolved: false,
             opaque: false,
+            shell_stop: None,
             dynamic_strict: false,
             assigned_paths: Vec::new(),
             egress: false,
@@ -236,7 +238,7 @@ pub fn extract_bash_commands(command: &str, cwd: &Path) -> Vec<CommandExtraction
     let mut commands = Vec::new();
     let mut scripts = script::Scripts::default();
 
-    let simple_commands = decompose_in(command, &env);
+    let (simple_commands, stop) = decompose::decompose_bounded(command, &env, None, false);
     // A script the string writes is read as written, not as it is on disk now.
     scripts.collect_writes(&simple_commands, cwd);
     let lookup_changed = simple_commands.iter().any(|simple| simple.lookup_changed);
@@ -245,7 +247,11 @@ pub fn extract_bash_commands(command: &str, cwd: &Path) -> Vec<CommandExtraction
         let cwd = simple.cwd.as_deref().unwrap_or(cwd);
 
         // a change anywhere in the string can reach any name in it
-        commands.push(command_extraction(&simple, cwd, !lookup_changed));
+        let mut found = command_extraction(&simple, cwd, !lookup_changed);
+        if found.opaque {
+            found.shell_stop = stop;
+        }
+        commands.push(found);
         // An interpreter run on a script file: what is in the file is read too.
         script::inspect(&simple, cwd, &env, 0, &mut scripts, &mut commands);
     }
@@ -299,6 +305,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
             unresolved: Vec::new(),
             cwd_unresolved: command.cwd_unresolved,
             opaque: true,
+            shell_stop: None,
             dynamic_strict: true,
             assigned_paths,
             egress: false,
@@ -475,6 +482,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
         unresolved,
         cwd_unresolved: command.cwd_unresolved,
         opaque: false,
+        shell_stop: None,
         dynamic_strict: is_dynamic_strict(program)
             || command.cwd_unresolved
             || inline_refusal.is_some(),

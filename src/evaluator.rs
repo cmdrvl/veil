@@ -784,6 +784,7 @@ pub(crate) fn dynamic_args_decision(
              command sets a variable to a protected path, so veil cannot show that it stays \
              clear of protected data"
         ),
+        DynamicReason::Unanalysable if !what.is_empty() => what.to_owned(),
         DynamicReason::Unanalysable => {
             "veil cannot analyse this command (unbalanced quotes, or more commands or levels \
              of nesting than it follows), so it cannot show that it reads nothing protected"

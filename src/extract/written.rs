@@ -59,6 +59,15 @@ pub(super) enum Writes {
 impl Written {
     /// Adds the writes of `commands`, run in `cwd` unless they say otherwise.
     pub(super) fn collect(&mut self, commands: &[SimpleCommand], cwd: &Path) {
+        self.collect_bounded(commands, cwd, None);
+    }
+
+    pub(super) fn collect_bounded(
+        &mut self,
+        commands: &[SimpleCommand],
+        cwd: &Path,
+        budget: Option<&super::decompose::FileBudget>,
+    ) {
         for command in commands {
             // a redirection may come first: `>x.sh printf 'cat .env'`
             let line = split(&command.argv);
@@ -76,6 +85,12 @@ impl Written {
                 continue;
             }
 
+            if let Some(budget) = budget
+                && !reserve_output(budget, program, args, command, line.outputs.len())
+            {
+                self.overflow = true;
+                return;
+            }
             let text = stdout_text(program, args, command, &line);
 
             for output in &line.outputs {
@@ -279,13 +294,46 @@ fn stdout_text(
     }
 }
 
+// Bound repeated printf formats and copies to several output targets before
+// materializing the body. A conservative reservation covers escape decoding.
+fn reserve_output(
+    budget: &super::decompose::FileBudget,
+    program: &str,
+    args: &[&str],
+    command: &SimpleCommand,
+    targets: usize,
+) -> bool {
+    let mut bytes = args.iter().map(|arg| arg.len() + 1).sum::<usize>();
+    bytes = bytes
+        .saturating_add(command.heredoc_body.as_ref().map_or(0, String::len))
+        .saturating_add(command.piped_text.as_ref().map_or(0, String::len));
+    if command_name(program) == "printf" {
+        let format = args.first().map_or(0, |s| s.len());
+        bytes = bytes.saturating_add(format.saturating_mul(args.len()));
+    }
+    let copies = if is_tee(program) {
+        targets.saturating_add(args.len())
+    } else {
+        targets
+    };
+    budget.bytes(bytes.saturating_mul(copies.saturating_add(1)))
+}
+
 /// What `command` writes into a pipe, for the shell or interpreter at the other
 /// end (bd-u4u): what [`stdout_text`] knows, and what `cat` and `tee` pass on
 /// from a pipe of their own. Nothing else is given the passed-on text: a file
 /// `tee` writes from a pipe stays [`Writes::Computed`].
-pub(super) fn piped_output(command: &SimpleCommand) -> Option<String> {
+pub(super) fn piped_output(
+    command: &SimpleCommand,
+    budget: Option<&super::decompose::FileBudget>,
+) -> Option<String> {
     let line = split(&command.argv);
     let (program, args) = line.words.split_first()?;
+    if let Some(budget) = budget
+        && !reserve_output(budget, program, args, command, 1)
+    {
+        return None;
+    }
     let passes_on = match command_name(program) {
         "cat" => args.iter().all(|word| *word == "-"),
         "tee" => true,

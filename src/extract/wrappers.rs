@@ -675,7 +675,7 @@ fn expand_inner(command: SimpleCommand, depth: usize, run: &mut Run, out: &mut V
         hops += 1;
         if hops > MAX_DEPTH {
             // Too many wrappers to follow; what is left is not analysed.
-            run.truncated = true;
+            run.depth_stop();
             break;
         }
     }

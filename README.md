@@ -756,6 +756,13 @@ under the `dynamic_args` stance, which refuses it by default.
 It also errs the other way. A path named in a comment or a docstring is judged
 like one in code, so `# was data/clients/x.csv` is denied.
 
+Shell files get 1,024 command segments each and 4,096 across the Bash call.
+The inline limit is still 64. Nested commands and stored actions count against
+the enclosing budget. File inspection also limits cumulative scanning and
+expansion work and path resolution. An opaque tail follows `dynamic_args`.
+The diagnostic identifies the limit and, where known, the first uncovered
+line and byte. A recognized protected read remains subject to its own policy.
+
 A script veil cannot read in full is not guessed at. The limits are 256 KiB for
 one script, 16 scripts, 1 MiB of script text and 3 levels of one script
 running another for one Bash call; the work done reading a script is bounded

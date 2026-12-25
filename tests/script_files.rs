@@ -457,11 +457,19 @@ fn an_unanalysable_shell_script_tail_does_not_hide_a_protected_read() {
     assert_eq!(records[0]["reason_class"], "dynamic_path_unresolvable");
 
     let truncated = repo("shell-opaque-limit");
-    let mut text = "echo ok\n".repeat(64);
+    let mut text = "echo ok\n".repeat(1024);
     text.push_str("cat data/clients/holdings.csv\n");
     truncated.write("many.sh", &text);
 
     let verdict = assert_denied(&truncated, "bash many.sh");
+    assert!(
+        verdict
+            .reason()
+            .contains("script_segments (limit 1024) at line 1025, byte 8193"),
+        "{}",
+        verdict.reason()
+    );
+    assert!(!verdict.reason().contains(HOLDINGS));
     assert!(
         verdict.reason().contains("found in script `many.sh`"),
         "{}",
@@ -471,6 +479,160 @@ fn an_unanalysable_shell_script_tail_does_not_hide_a_protected_read() {
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0]["origin"], "script");
     assert_eq!(records[0]["reason_class"], "dynamic_path_unresolvable");
+}
+
+#[test]
+fn shell_files_have_their_own_budget_and_still_check_the_last_read() {
+    let repo = repo_with(
+        "shell-budget",
+        "default = \"deny\"\ndynamic_args = \"deny\"",
+    );
+    for count in [64, 65, 70, 300, 1024] {
+        repo.write("build.sh", &"echo ok\n".repeat(count));
+        assert_allowed(&repo, "bash build.sh");
+    }
+    for count in [65, 300, 1024] {
+        repo.write(
+            "build.sh",
+            &format!("{}cat {HOLDINGS}\n", "echo ok\n".repeat(count - 1)),
+        );
+        let verdict = assert_denied(&repo, "bash build.sh");
+        assert!(
+            verdict.reason().contains("direct read"),
+            "{}",
+            verdict.reason()
+        );
+        let records = repo.records();
+        let record = records.last().unwrap();
+        assert_eq!(record["reason_class"], "direct_read");
+        assert!(record["path"].as_str().unwrap().ends_with(HOLDINGS));
+    }
+    assert_allowed(&repo, &"echo ok; ".repeat(64));
+    assert!(
+        assert_denied(&repo, &"echo ok; ".repeat(65))
+            .reason()
+            .contains("inline_segments")
+    );
+}
+
+#[test]
+fn shell_tail_policy_is_independent_of_a_known_read() {
+    for mode in ["deny", "warn", "allow"] {
+        let repo = repo_with(
+            mode,
+            &format!("default = \"deny\"\ndynamic_args = \"{mode}\""),
+        );
+        let tail = "echo ok\n".repeat(1025);
+        repo.write("long.sh", &tail);
+        assert_eq!(call(&repo, "bash long.sh").denied(), mode == "deny");
+        if mode == "warn" {
+            assert!(repo.records().iter().any(|r| {
+                r["reason"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("script_segments"))
+            }));
+        }
+        repo.write("long.sh", &format!("cat {HOLDINGS}\n{tail}"));
+        assert!(
+            assert_denied(&repo, "bash long.sh")
+                .reason()
+                .contains("direct read")
+        );
+    }
+}
+
+#[test]
+fn shell_file_locations_follow_source_lines_not_command_count() {
+    let repo = repo("spans");
+    let prefix = "#!/bin/sh\n# setup\n".to_owned() + &"echo a; echo b\n".repeat(512);
+    repo.write("build.sh", &format!("{prefix}  echo secret-marker\n"));
+    let verdict = assert_denied(&repo, "bash build.sh");
+    assert!(
+        verdict
+            .reason()
+            .contains(&format!("line 515, byte {}", prefix.len() + 3)),
+        "{}",
+        verdict.reason()
+    );
+    assert!(!verdict.reason().contains("secret-marker"));
+    repo.write("build.sh", "echo ok\n  echo 'bad\n");
+    let verdict = assert_denied(&repo, "bash build.sh");
+    assert!(verdict.reason().contains("shell_syntax"));
+    assert!(verdict.reason().contains("line 2"));
+    assert!(!verdict.reason().contains("bad"));
+}
+
+#[test]
+fn long_install_shapes_and_nested_commands_reach_policy() {
+    let repo = repo("install");
+    let mut script = String::from("#!/bin/sh\nset -eu\nroot=clean\n");
+    for n in 0..100 {
+        script.push_str(&format!("mkdir -p \"$root/bin\"\nprintf '%s\\n' tool{n} > \"$root/tool{n}.txt\"\nchmod +x \"$root/tool{n}.txt\"\n"));
+    }
+    repo.write("install.sh", &script);
+    assert_allowed(&repo, "bash install.sh");
+    script.push_str("bash -c 'cat data/clients/holdings.csv'\n");
+    repo.write("install.sh", &script);
+    assert!(
+        assert_denied(&repo, "bash install.sh")
+            .reason()
+            .contains("direct read")
+    );
+
+    repo.write(
+        "last.sh",
+        &format!("{}echo $(echo ok)\n", "echo ok\n".repeat(1023)),
+    );
+    assert!(
+        assert_denied(&repo, "bash last.sh")
+            .reason()
+            .contains("script_segments")
+    );
+    repo.write(
+        "write.sh",
+        &format!(
+            "{}printf 'cat {HOLDINGS}\\n' > child.sh\nbash child.sh\n",
+            "echo ok\n".repeat(300)
+        ),
+    );
+    assert!(
+        assert_denied(&repo, "bash write.sh")
+            .reason()
+            .contains("direct read")
+    );
+}
+
+#[test]
+fn repeated_files_share_the_hook_budget() {
+    let repo = repo("shared-budget");
+    repo.write("many.sh", &"echo ok\n".repeat(1024));
+    repo.write("one.sh", "echo done\n");
+    let four = "bash many.sh; ".repeat(4);
+    assert_allowed(&repo, &four);
+    let verdict = assert_denied(&repo, &format!("{four}bash one.sh"));
+    assert!(
+        verdict
+            .reason()
+            .contains("script_total_segments (limit 4096) at line 1"),
+        "{}",
+        verdict.reason()
+    );
+}
+
+#[test]
+fn stored_code_cannot_lose_the_last_budget_stop() {
+    let repo = repo("trap-budget");
+    repo.write(
+        "trap.sh",
+        &format!("{}trap 'echo hidden' EXIT\n", "echo ok\n".repeat(1023)),
+    );
+    let verdict = assert_denied(&repo, "bash trap.sh");
+    assert!(
+        verdict.reason().contains("script_segments"),
+        "{}",
+        verdict.reason()
+    );
+    assert!(!verdict.reason().contains("echo hidden"));
 }
 
 #[test]

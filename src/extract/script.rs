@@ -35,9 +35,9 @@ use std::path::{Path, PathBuf};
 use super::{
     ArgvPath, ArgvResolver, CommandExtraction, InterpreterKind, Origin, PathExposure,
     RedirectTarget, SUBSTITUTION, ScriptSource, ShellEnv, SimpleCommand, command_extraction,
-    command_name, decompose_in, exec, extract_interpreter_script_paths, home_directory,
-    ignorable_system_path, interpreter_kind, is_plain_name, jq, lexical_path, normalize_candidates,
-    path_shaped, sed, strip_redirection_words,
+    command_name, exec, extract_interpreter_script_paths, home_directory, ignorable_system_path,
+    interpreter_kind, is_plain_name, jq, lexical_path, normalize_candidates, path_shaped, sed,
+    strip_redirection_words,
     written::{Writes, Written},
 };
 
@@ -65,6 +65,7 @@ pub(super) struct Scripts {
     read: usize,
     bytes: u64,
     written: Written,
+    budget: std::rc::Rc<super::decompose::FileBudget>,
 }
 
 impl Scripts {
@@ -117,7 +118,7 @@ pub(super) fn inspect(
         Contents::Unread(why) => out.push(extraction(&run.program, &run.name, source(Some(why)))),
         Contents::Computed => out.push(computed(&run.program, &run.name, source(None))),
         Contents::Text(text) if run.kind == InterpreterKind::Shell => {
-            shell_commands(&text, &source(None), cwd, env, depth, scripts, out);
+            shell_commands(&text, &source(None), env, depth, scripts, out, true);
         }
         Contents::Text(text) => {
             let source = source(None);
@@ -137,7 +138,7 @@ pub(super) fn inspect(
             // the commands the file hands to the shell, as if they were typed (bd-5iy)
             if let Some(language) = language_of(run.kind) {
                 for line in exec::find(language, &text).commands {
-                    shell_commands(&line, &source, cwd, env, depth, scripts, out);
+                    shell_commands(&line, &source, env, depth, scripts, out, false);
                 }
             }
         }
@@ -250,7 +251,12 @@ fn typed_commands(
         home: env.home.clone(),
     };
 
-    let commands = decompose_in(line, &inner_env);
+    let (commands, stop) = super::decompose::decompose_bounded(
+        line,
+        &inner_env,
+        (depth > 0).then(|| scripts.budget.clone()),
+        false,
+    );
     scripts.collect_writes(&commands, cwd);
 
     for inner in commands {
@@ -260,6 +266,9 @@ fn typed_commands(
         // run by the interpreter, as `sh -c` runs its string. Text veil cannot
         // analyse comes back opaque from `command_extraction`.
         found.origin = Origin::Wrapper;
+        if found.opaque {
+            found.shell_stop = stop;
+        }
         out.push(found);
 
         if !inner.is_opaque() {
@@ -322,7 +331,7 @@ fn inspect_awk(
                 out.push(found);
 
                 for line in exec::find(exec::Language::Awk, &text).commands {
-                    shell_commands(&line, &source, cwd, env, depth, scripts, out);
+                    shell_commands(&line, &source, env, depth, scripts, out, false);
                 }
             }
         }
@@ -336,25 +345,51 @@ fn inspect_awk(
 fn shell_commands(
     text: &str,
     source: &ScriptSource,
-    cwd: &Path,
     env: &ShellEnv,
     depth: usize,
     scripts: &mut Scripts,
     out: &mut Vec<CommandExtraction>,
+    file: bool,
 ) {
+    let cwd = source.run_in.as_path();
     let inner_env = ShellEnv {
         cwd: Some(cwd.to_path_buf()),
         home: env.home.clone(),
     };
 
-    let commands = decompose_in(text, &inner_env);
-    scripts.collect_writes(&commands, cwd);
+    let (commands, stop) =
+        super::decompose::decompose_bounded(text, &inner_env, Some(scripts.budget.clone()), file);
+    scripts
+        .written
+        .collect_bounded(&commands, cwd, Some(&scripts.budget));
+    let stop = stop.or_else(|| {
+        scripts
+            .budget
+            .exhausted()
+            .map(|cause| super::decompose::ShellStop::new(cause, "", None))
+    });
+    let mut has_tail = false;
 
     for inner in commands {
         if inner.argv.is_empty() && !inner.is_opaque() {
             continue;
         }
         let inner_cwd = inner.cwd.as_deref().unwrap_or(cwd);
+        // Reserve the resolution work before projection, including failed lookups.
+        // Each operand can be examined as an argument, a reader path and a write.
+        let operands = inner.argv.len().saturating_sub(1);
+        if !inner.is_opaque() && !scripts.budget.probes(operands.saturating_mul(3)) {
+            let mut found = command_extraction(&SimpleCommand::opaque(), cwd, false);
+            found.origin = Origin::Script;
+            found.script = Some(source.clone());
+            found.shell_stop = Some(super::decompose::ShellStop::new(
+                super::decompose::Stop::Probes,
+                "",
+                None,
+            ));
+            out.push(found);
+            break;
+        }
         let mut found = command_extraction(&inner, inner_cwd, false);
 
         found.origin = Origin::Script;
@@ -371,12 +406,23 @@ fn shell_commands(
         // Keep the decomposer's opaque tail. Dropping it would let a protected
         // read after an unbalanced construct or the segment cap disappear.
         found.opaque = inner.is_opaque();
+        if found.opaque {
+            found.shell_stop = stop;
+            has_tail = true;
+        }
         found.dynamic_strict = false;
         out.push(found);
 
         if !inner.is_opaque() {
             inspect(&inner, inner_cwd, env, depth + 1, scripts, out);
         }
+    }
+    if !has_tail && let Some(stop) = stop {
+        let mut found = command_extraction(&SimpleCommand::opaque(), cwd, false);
+        found.origin = Origin::Script;
+        found.script = Some(source.clone());
+        found.shell_stop = Some(stop);
+        out.push(found);
     }
 }
 
@@ -655,6 +701,7 @@ fn extraction(program: &str, name: &str, source: ScriptSource) -> CommandExtract
         unresolved: Vec::new(),
         cwd_unresolved: false,
         opaque: false,
+        shell_stop: None,
         dynamic_strict: false,
         assigned_paths: Vec::new(),
         egress: false,
@@ -1848,6 +1895,7 @@ fn join_two(left: &str, right: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::extract::decompose_in;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;

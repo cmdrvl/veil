@@ -36,6 +36,114 @@ pub use super::expand::ShellEnv;
 pub const MAX_DEPTH: usize = 8;
 /// Segments analysed in one command string, counted across every level.
 pub const MAX_SEGMENTS: usize = 64;
+const FILE_SEGMENTS: usize = 1024;
+const TOTAL_SEGMENTS: usize = 4096;
+const WORK_BYTES: usize = 8 * 1024 * 1024;
+const PROBES: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Stop {
+    Syntax,
+    Depth,
+    Inline,
+    File,
+    Total,
+    Work,
+    Probes,
+}
+
+impl Stop {
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Syntax => "shell_syntax (unbalanced or incomplete shell text)",
+            Self::Depth => "shell_depth (limit 8)",
+            Self::Inline => "inline_segments (limit 64)",
+            Self::File => "script_segments (limit 1024)",
+            Self::Total => "script_total_segments (limit 4096)",
+            Self::Work => "script_work_bytes (limit 8388608)",
+            Self::Probes => "script_probes (limit 16384)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShellStop {
+    cause: Stop,
+    offset: Option<usize>,
+    line: Option<usize>,
+}
+
+impl ShellStop {
+    pub(super) fn new(cause: Stop, text: &str, offset: Option<usize>) -> Self {
+        let line = offset.map(|at| {
+            1 + text.as_bytes()[..at]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+        });
+        Self {
+            cause,
+            offset,
+            line,
+        }
+    }
+
+    pub(crate) fn reason(self) -> String {
+        let location = self
+            .line
+            .zip(self.offset)
+            .map_or_else(String::new, |(line, byte)| {
+                format!(" at line {line}, byte {}", byte + 1)
+            });
+        format!(
+            "veil cannot analyse this command: {}{location}. Check the syntax or split the script",
+            self.cause.detail()
+        )
+    }
+}
+
+/// The counters belong to the hook call. A new shell file gets a new local
+/// segment limit, never a new allowance for the work of inspecting files.
+#[derive(Default)]
+pub(super) struct FileBudget {
+    segments: std::cell::Cell<usize>,
+    bytes: std::cell::Cell<usize>,
+    probes: std::cell::Cell<usize>,
+    exhausted: std::cell::Cell<Option<Stop>>,
+}
+
+impl FileBudget {
+    fn charge(
+        &self,
+        counter: &std::cell::Cell<usize>,
+        amount: usize,
+        limit: usize,
+        cause: Stop,
+    ) -> bool {
+        if self.exhausted.get().is_some() && cause != Stop::Probes {
+            return false;
+        }
+        if let Some(next) = counter.get().checked_add(amount).filter(|&n| n <= limit) {
+            counter.set(next);
+            true
+        } else {
+            self.exhausted.set(self.exhausted.get().or(Some(cause)));
+            false
+        }
+    }
+
+    pub(super) fn bytes(&self, amount: usize) -> bool {
+        self.charge(&self.bytes, amount, WORK_BYTES, Stop::Work)
+    }
+
+    pub(super) fn probes(&self, amount: usize) -> bool {
+        self.charge(&self.probes, amount, PROBES, Stop::Probes)
+    }
+
+    pub(super) fn exhausted(&self) -> Option<Stop> {
+        self.exhausted.get()
+    }
+}
 
 /// What an `xargs` command has in [`SimpleCommand::unresolved`]: the arguments
 /// it reads from standard input, which no text shows.
@@ -269,6 +377,9 @@ impl SimpleCommand {
 #[derive(Default)]
 pub(super) struct Run {
     segments: usize,
+    file: bool,
+    budget: Option<std::rc::Rc<FileBudget>>,
+    stop: Option<ShellStop>,
     pub(super) truncated: bool,
     pub(super) failed: bool,
     pub(super) env: ShellEnv,
@@ -283,9 +394,33 @@ pub(super) struct Run {
 }
 
 impl Run {
-    fn take_segment(&mut self) -> bool {
-        if self.segments >= MAX_SEGMENTS {
+    pub(super) fn depth_stop(&mut self) {
+        self.truncated = true;
+        self.stop
+            .get_or_insert(ShellStop::new(Stop::Depth, "", None));
+    }
+
+    fn limit(&self) -> usize {
+        if self.file {
+            FILE_SEGMENTS
+        } else {
+            MAX_SEGMENTS
+        }
+    }
+
+    fn take_segment(&mut self, text: &str, offset: Option<usize>) -> bool {
+        let cause = if self.segments >= self.limit() {
+            Some(if self.file { Stop::File } else { Stop::Inline })
+        } else if let Some(budget) = &self.budget {
+            (!budget.charge(&budget.segments, 1, TOTAL_SEGMENTS, Stop::Total))
+                .then(|| budget.exhausted().expect("failed charge"))
+        } else {
+            None
+        };
+        if let Some(cause) = cause {
             self.truncated = true;
+            self.stop
+                .get_or_insert_with(|| ShellStop::new(cause, text, offset));
             return false;
         }
         self.segments += 1;
@@ -304,26 +439,59 @@ pub fn decompose(command: &str) -> Vec<SimpleCommand> {
 /// [`decompose`] for a command that runs where `env` says: `$PWD` is its
 /// working directory, `$HOME` and `~` its home.
 pub fn decompose_in(command: &str, env: &ShellEnv) -> Vec<SimpleCommand> {
+    decompose_bounded(command, env, None, false).0
+}
+
+pub(super) fn decompose_bounded(
+    command: &str,
+    env: &ShellEnv,
+    budget: Option<std::rc::Rc<FileBudget>>,
+    file: bool,
+) -> (Vec<SimpleCommand>, Option<ShellStop>) {
     let mut run = Run {
         env: env.clone(),
-        vars: Vars::for_command(command),
+        vars: Vars::bounded(command, budget.clone()),
+        budget,
+        file,
         ..Run::default()
     };
     let mut commands = Vec::new();
 
     script(command, Origin::Top, 0, &mut run, &mut commands);
 
+    if let Some(cause) = run.budget.as_ref().and_then(|b| b.exhausted()) {
+        run.stop.get_or_insert(ShellStop::new(cause, "", None));
+    }
     if run.failed {
-        return vec![SimpleCommand::opaque()];
+        return (
+            vec![SimpleCommand::opaque()],
+            run.stop.or(Some(ShellStop::new(Stop::Syntax, "", None))),
+        );
+    }
+    let assignments = run.assigned.iter().map(String::len).sum::<usize>();
+    let paths = run
+        .assigned
+        .iter()
+        .map(|v| v.split_whitespace().count())
+        .sum::<usize>();
+    for simple in &mut commands {
+        if let Some(budget) = &run.budget
+            && (!budget.bytes(assignments) || !budget.probes(paths))
+        {
+            run.truncated = true;
+            break;
+        }
+        simple.assigned = run.assigned.clone();
+        simple.lookup_changed = run.lookup_changed;
+    }
+    if let Some(cause) = run.budget.as_ref().and_then(|b| b.exhausted()) {
+        run.truncated = true;
+        run.stop.get_or_insert(ShellStop::new(cause, "", None));
     }
     if run.truncated {
         commands.push(SimpleCommand::opaque());
     }
-    for simple in &mut commands {
-        simple.assigned = run.assigned.clone();
-        simple.lookup_changed = run.lookup_changed;
-    }
-    commands
+    (commands, run.stop)
 }
 
 /// Reads text the shell stores and may run later, such as a `trap` action, and
@@ -344,13 +512,19 @@ pub(super) fn read_stored_code(
     let mut stored = Run {
         segments: run.segments,
         env: run.env.clone(),
-        vars: Vars::for_command(text),
+        vars: Vars::bounded(text, run.budget.clone()),
+        budget: run.budget.clone(),
+        file: run.file,
         ..Run::default()
     };
     let mut commands = Vec::new();
 
     script(text, Origin::Wrapper, depth + 1, &mut stored, &mut commands);
     run.segments = stored.segments;
+    if stored.truncated {
+        run.truncated = true;
+        run.stop = run.stop.or(stored.stop);
+    }
 
     if !stored.failed {
         for mut command in commands {
@@ -414,11 +588,30 @@ fn script_body(
     out: &mut Vec<SimpleCommand>,
 ) {
     if depth > MAX_DEPTH {
+        run.depth_stop();
+        return;
+    }
+    if let Some(budget) = &run.budget
+        && !budget.bytes(text.len())
+    {
         run.truncated = true;
         return;
     }
-    let Some(segments) = scan(text) else {
+    let mut failed_at = 0;
+    let Some(segments) = scan_at(text, &mut failed_at, run.budget.as_deref()) else {
         run.failed = true;
+        let cause = run
+            .budget
+            .as_ref()
+            .and_then(|b| b.exhausted())
+            .unwrap_or(Stop::Syntax);
+        run.stop.get_or_insert_with(|| {
+            ShellStop::new(
+                cause,
+                text,
+                (depth == 0 && origin == Origin::Top).then_some(failed_at),
+            )
+        });
         return;
     };
 
@@ -433,7 +626,17 @@ fn script_body(
     let mut segments = segments.into_iter();
 
     while let Some(segment) = segments.next() {
-        if !run.take_segment() {
+        let offset = (depth == 0 && origin == Origin::Top).then_some(segment.offset);
+        if !run.take_segment(text, offset) {
+            return;
+        }
+        if let Some(budget) = &run.budget
+            && (!budget.bytes(segment.text.len()) || !budget.probes(1))
+        {
+            run.truncated = true;
+            run.stop.get_or_insert_with(|| {
+                ShellStop::new(budget.exhausted().expect("failed charge"), text, offset)
+            });
             return;
         }
         let mut piped_text = written_to_pipe.take();
@@ -450,7 +653,10 @@ fn script_body(
             // Once a nested call exhausts the shared budget, later bodies can
             // add nothing. Keep the commands already found and the opaque tail
             // decompose_in adds, without scanning every remaining body again.
-            if run.truncated && run.segments >= MAX_SEGMENTS {
+            if run.budget.as_ref().is_some_and(|b| b.exhausted().is_some()) {
+                return;
+            }
+            if run.truncated && run.segments >= run.limit() {
                 break;
             }
         }
@@ -579,7 +785,9 @@ fn script_body(
         if matches!(segments.as_slice(), [next, ..] if next.takes_piped_text)
             && out.len() > first_of_line
         {
-            written_to_pipe = out.last().and_then(written::piped_output);
+            written_to_pipe = out
+                .last()
+                .and_then(|command| written::piped_output(command, run.budget.as_deref()));
         }
         if let Some((first, line)) = line {
             keep_writes(writes, line, first, out);
@@ -889,6 +1097,7 @@ pub(super) fn emit(mut command: SimpleCommand, out: &mut Vec<SimpleCommand>) {
 /// The text between two separators, with what the scanner learned about it.
 #[derive(Default)]
 struct Segment {
+    offset: usize,
     /// Shell text for the word splitter: quotes kept, substitutions replaced by
     /// [`SUBSTITUTION`], here-document operators removed.
     text: String,
@@ -943,7 +1152,12 @@ struct PendingHeredoc {
 /// Splits `text` at unquoted separators. `None` for text `shlex` would also
 /// reject: an unterminated quote, substitution or backtick, or a trailing
 /// backslash.
+#[cfg(test)]
 fn scan(text: &str) -> Option<Vec<Segment>> {
+    scan_at(text, &mut 0, None)
+}
+
+fn scan_at(text: &str, failed_at: &mut usize, budget: Option<&FileBudget>) -> Option<Vec<Segment>> {
     let bytes = text.as_bytes();
 
     // Text with nothing the scanner acts on (`echo c`, `cat data/x.csv`) is one
@@ -975,6 +1189,25 @@ fn scan(text: &str) -> Option<Vec<Segment>> {
     let mut i = 0;
 
     while i < bytes.len() {
+        if word_start
+            && !bytes[i].is_ascii_whitespace()
+            && current.text.trim().is_empty()
+            && current.substitutions.is_empty()
+        {
+            current.offset = i;
+        }
+        *failed_at = i;
+        if let Some(budget) = budget
+            && matches!(bytes[i], b';' | b'(' | b')' | b'\n' | b'&' | b'|')
+            && !current.is_blank()
+            && !budget.bytes(
+                cwd_scopes
+                    .len()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+        {
+            return None;
+        }
         let (was_fd, was_operator) = (fd, in_operator);
         (fd, in_operator) = (false, false);
 
@@ -1304,7 +1537,8 @@ fn end_segment(
 ) {
     let mut finished = std::mem::take(current);
     finished.stdin_piped = *piped;
-    finished.cwd_scopes = (!cwd_scopes.is_empty()).then(|| cwd_scopes.to_vec());
+    finished.cwd_scopes =
+        (!cwd_scopes.is_empty() && !finished.is_blank()).then(|| cwd_scopes.to_vec());
     finished.isolated = *piped || next_piped || background;
     segments.push(finished);
     *piped = next_piped;
@@ -2292,6 +2526,46 @@ mod tests {
             let commands = decompose(command);
             assert_eq!(commands, vec![SimpleCommand::opaque()], "{command}");
             assert!(commands[0].is_opaque() && commands[0].has_dynamic_args());
+        }
+    }
+
+    #[test]
+    fn shared_limits_charge_before_work_and_latch_the_first_failure() {
+        for (limit, cause) in [
+            (PROBES, Stop::Probes),
+            (WORK_BYTES, Stop::Work),
+            (TOTAL_SEGMENTS, Stop::Total),
+        ] {
+            let budget = FileBudget::default();
+            let counter = match cause {
+                Stop::Probes => &budget.probes,
+                Stop::Work => &budget.bytes,
+                _ => &budget.segments,
+            };
+            assert!(budget.charge(counter, limit - 1, limit, cause));
+            assert!(budget.charge(counter, 1, limit, cause));
+            assert!(!budget.charge(counter, 1, limit, cause));
+            assert_eq!(budget.exhausted(), Some(cause));
+            assert_eq!(counter.get(), limit);
+            assert!(!budget.bytes(1));
+        }
+    }
+
+    #[test]
+    fn file_work_is_bounded_before_scope_and_variable_expansion() {
+        for text in [
+            format!(
+                "{}{}{}",
+                "(".repeat(2000),
+                "echo x;".repeat(1000),
+                ")".repeat(2000)
+            ),
+            format!("a={}\necho {}\n", "x".repeat(8192), "$a".repeat(2048)),
+        ] {
+            let (commands, stop) =
+                decompose_bounded(&text, &ShellEnv::default(), Some(Default::default()), true);
+            assert_eq!(stop.unwrap().cause, Stop::Work);
+            assert!(commands.last().unwrap().is_opaque());
         }
     }
 

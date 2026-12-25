@@ -86,6 +86,7 @@ pub(super) struct Word {
 /// The variables of one command string whose values veil is sure of.
 #[derive(Default)]
 pub(super) struct Vars {
+    budget: Option<std::rc::Rc<super::decompose::FileBudget>>,
     values: BTreeMap<String, String>,
     /// The loop variables of `for name in words; do ...; done` whose words are
     /// all known: a word that uses one stands for each value in turn.
@@ -121,8 +122,17 @@ enum Quote {
 impl Vars {
     /// The variables of `command`, with every name that cannot be trusted
     /// already marked.
+    #[cfg(test)]
     pub(super) fn for_command(command: &str) -> Self {
+        Self::bounded(command, None)
+    }
+
+    pub(super) fn bounded(
+        command: &str,
+        budget: Option<std::rc::Rc<super::decompose::FileBudget>>,
+    ) -> Self {
         Self {
+            budget,
             values: BTreeMap::new(),
             loops: BTreeMap::new(),
             doubtful: BTreeSet::new(),
@@ -220,6 +230,17 @@ impl Vars {
     }
 
     fn lookup(&self, name: &str, env: &ShellEnv, binding: &[(&str, &str)]) -> Option<String> {
+        if let Some(budget) = &self.budget {
+            let size = binding
+                .iter()
+                .find(|(bound, _)| *bound == name)
+                .map(|(_, v)| v.len())
+                .or_else(|| self.values.get(name).map(String::len))
+                .unwrap_or_default();
+            if !budget.bytes(size) {
+                return None;
+            }
+        }
         let known = if let Some((_, value)) = binding.iter().find(|(bound, _)| *bound == name) {
             Some((*value).to_owned())
         } else if let Some(value) = self.values.get(name) {
@@ -265,7 +286,7 @@ impl Vars {
             } else if !written.contains('{') {
                 self.push_alternative(written, written, env, &mut words)?;
             } else {
-                match brace_expand(written) {
+                match brace_expand_bounded(written, self.budget.as_deref()) {
                     Some(alternatives) => {
                         for alternative in &alternatives {
                             self.push_alternative(written, alternative, env, &mut words)?;
@@ -365,6 +386,11 @@ impl Vars {
         env: &ShellEnv,
         words: &mut Vec<Word>,
     ) -> Option<()> {
+        if let Some(budget) = &self.budget
+            && !budget.bytes(alternative.len())
+        {
+            return None;
+        }
         let processed = self.process(alternative, env, binding);
         if processed.text.is_empty() && !processed.quoted {
             // an unquoted expansion of nothing leaves no word
@@ -1056,13 +1082,30 @@ fn builtins_set_names(
 /// `data/a.csv` and `data/b.csv`, `{1..3}` is `1 2 3`. Braces in quotes, `${...}`
 /// and groups that are not lists (`{}`, `{a}`) stay as they are. `None` when
 /// more than [`MAX_BRACE_WORDS`] words would result.
+#[cfg(test)]
 fn brace_expand(word: &str) -> Option<Vec<String>> {
+    brace_expand_bounded(word, None)
+}
+
+fn brace_expand_bounded(
+    word: &str,
+    budget: Option<&super::decompose::FileBudget>,
+) -> Option<Vec<String>> {
     let mut out = Vec::new();
-    expand_braces(word, &mut out)?;
+    expand_braces(word, &mut out, budget)?;
     Some(out)
 }
 
-fn expand_braces(word: &str, out: &mut Vec<String>) -> Option<()> {
+fn expand_braces(
+    word: &str,
+    out: &mut Vec<String>,
+    budget: Option<&super::decompose::FileBudget>,
+) -> Option<()> {
+    if let Some(budget) = budget
+        && !budget.bytes(word.len())
+    {
+        return None;
+    }
     let Some(group) = find_group(word)? else {
         if out.len() >= MAX_BRACE_WORDS {
             return None;
@@ -1073,7 +1116,7 @@ fn expand_braces(word: &str, out: &mut Vec<String>) -> Option<()> {
 
     for item in &group.items {
         let next = format!("{}{item}{}", &word[..group.open], &word[group.close + 1..]);
-        expand_braces(&next, out)?;
+        expand_braces(&next, out, budget)?;
     }
     Some(())
 }
