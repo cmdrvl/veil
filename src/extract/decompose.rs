@@ -1016,10 +1016,11 @@ fn for_header(words: &[Word]) -> Option<(&str, Option<Vec<String>>)> {
 /// Asked before assignments and loop headers are taken off a segment, which is
 /// where `PATH=x cmd` and `for PATH in x` are still to be seen.
 fn segment_changes_lookup(words: &[Word]) -> bool {
-    let words: Vec<&Word> = words
+    let leading = words
         .iter()
-        .skip_while(|word| is_leading_keyword(&word.text))
-        .collect();
+        .take_while(|word| is_leading_keyword(&word.text))
+        .count();
+    let words = &words[leading..];
     let unresolved_program = words
         .iter()
         .find(|word| !is_shell_assignment(&word.text))

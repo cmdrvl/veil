@@ -102,6 +102,11 @@ fn assignment_changes_what_follows(word: &str) -> bool {
 /// `${PATH:=x}` and `${PATH=x}` assign while they expand, and `${!name:=x}`
 /// assigns whatever `name` names.
 fn expands_into_a_lookup_variable(word: &str) -> bool {
+    // Every assignment expansion needs a brace. Avoid constructing a
+    // substring searcher for each ordinary or already-expanded word.
+    if !word.as_bytes().contains(&b'{') {
+        return false;
+    }
     word.split("${").skip(1).any(|expansion| {
         let (indirect, expansion) = match expansion.strip_prefix('!') {
             Some(rest) => (true, rest),
