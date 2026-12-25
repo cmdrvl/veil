@@ -966,7 +966,10 @@ fn a_disconnect_preserves_only_committed_reads() {
 
     let client = broker.send(&broker.shape_request());
     let due = Instant::now() + ANSWER_DUE;
-    while !registry.path().exists() {
+    while !matches!(
+        registry.lookup(&report, Some("broker-waits")),
+        veil::derived::Lookup::Derived(_)
+    ) {
         assert!(Instant::now() < due);
         std::thread::sleep(Duration::from_millis(5));
     }
