@@ -48,6 +48,30 @@ struct Config {
     facts: BTreeMap<String, Entry>,
 }
 
+fn screened(
+    scanner: &BrokerOutputScanner,
+    output: super::linux::Output,
+) -> Result<Response, Error> {
+    screen_result(scanner, &output.stdout, &output.stderr).map_err(|_| Error::Withheld)?;
+    Ok(Response::Result {
+        stdout: String::from_utf8(output.stdout).map_err(|_| Error::Withheld)?,
+        stderr: String::from_utf8(output.stderr).map_err(|_| Error::Withheld)?,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_scanner_error_withholds_both_channels() {
+    let output = super::linux::Output {
+        stdout: b"public prefix".to_vec(),
+        stderr: vec![b'x'; crate::broker_output::MAX_BROKER_OUTPUT_BYTES + 1],
+    };
+    assert_eq!(
+        screened(&BrokerOutputScanner::new(), output).unwrap_err(),
+        Error::Withheld
+    );
+}
+
 fn digest(value: &str) -> Result<[u8; 32], Error> {
     blake3::Hash::from_hex(value)
         .map(|hash| *hash.as_bytes())
@@ -224,12 +248,7 @@ impl Host {
             &self.stopped,
             Some(socket),
         )?;
-        screen_result(&self.scanner, &output.stdout, &output.stderr)
-            .map_err(|_| Error::Withheld)?;
-        let result = Response::Result {
-            stdout: String::from_utf8(output.stdout).map_err(|_| Error::Withheld)?,
-            stderr: String::from_utf8(output.stderr).map_err(|_| Error::Withheld)?,
-        };
+        let result = screened(&self.scanner, output)?;
         self.audit("screened", start)?;
         let state = self.state()?;
         state.release(&self.authority, &pin)?;

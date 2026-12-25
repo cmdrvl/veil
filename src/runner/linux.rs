@@ -9,7 +9,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{Error, supervisor::Lease};
+use super::{
+    Error,
+    supervisor::{Job, Lease},
+};
 use rustix::fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_setfl, memfd_create};
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
 
@@ -113,6 +116,31 @@ fn clear(group: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+fn finish_job(job: Job, group: &Path, result: Result<Output, Error>) -> Result<Output, Error> {
+    clear(group)?;
+    if matches!(result, Err(Error::Uncontained)) {
+        return Err(Error::Uncontained);
+    }
+    job.reaped();
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn failed_cleanup_quarantines_the_supervisor_even_after_success() {
+    let host = super::supervisor::Supervisor::default();
+    let lease = host.session().unwrap();
+    let output = Output {
+        stdout: b"partial".to_vec(),
+        stderr: Vec::new(),
+    };
+    // A missing kernel control file must never be treated as an empty group.
+    let result = finish_job(lease.job().unwrap(), Path::new("/dev/null"), Ok(output));
+    assert_eq!(result.unwrap_err(), Error::Uncontained);
+    assert!(matches!(lease.job(), Err(Error::Uncontained)));
+    assert!(matches!(host.session(), Err(Error::Uncontained)));
+}
+
 impl Backend {
     /// The host pre-provisions a private cgroup subtree and a read-only image.
     /// The image inventory and executable digests are trusted configuration.
@@ -208,12 +236,7 @@ impl Backend {
             return Err(Error::Uncontained);
         }
         let result = self.launch(group, script, input, cancelled, client);
-        clear(group)?;
-        if matches!(result, Err(Error::Uncontained)) {
-            return Err(Error::Uncontained);
-        }
-        job.reaped();
-        result
+        finish_job(job, group, result)
     }
 
     fn launch(
