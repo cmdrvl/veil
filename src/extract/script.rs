@@ -763,7 +763,7 @@ fn find_script(command: &SimpleCommand, cwd: &Path, scripts: &Scripts) -> Option
         shebang_kind_in(&path, &scripts.written).or_else(|| {
             // text veil cannot see has no first line to read: run by name, it is
             // a script whose text is unknown
-            (scripts.written.find(&path, path.exists()) == Writes::Computed)
+            (scripts.written.find(&path, fs::metadata(&path).is_ok()) == Writes::Computed)
                 .then_some(InterpreterKind::Shell)
         })
     } else {
