@@ -106,8 +106,11 @@ a note, and append precedes the final allow audit. Fix those two decisions.
 2. Prepare digests in memory. Clean stdout remains eligible at any exit status.
    Only new eligible `--out` or `--output` files at exit 0 or 1 qualify. Never
    register stderr or joins. A file-specific rejection excludes that file alone.
-   Return only bounded fixed reasons for skipped files, even on success. Never
-   include paths, raw notes, findings or tool error text in refusals.
+   Even on success, emit at most one notice per applicable class in this
+   order. Map pre-existing targets to `file_preexisting`, ineligible exit to
+   `file_exit`, read or budget gaps to `file_unverified` and failed screening
+   to `file_withheld`. No filenames, counts or free text. Never include paths,
+   raw notes, findings or tool error text in refusals.
    A file written directly by a legacy tool may already exist. Denial of registry
    access cannot retract that write or guarantee isolation from unmediated reads.
 3. Required audit of **authorization** must succeed before publishing any new
@@ -149,6 +152,28 @@ recipient who supplied it. Never resolve a file reference or accept a caller's
 public flag. Bound the frame before allocation and the decoded script before
 staging. The same isolation applies. Public means already releasable to this
 recipient, including all source text. Never infer it from an extension.
+
+**First integration.** Use a plain shell with the feature-gated
+`veil-runner request` client. Read one recipient request from stdin and return
+one complete response. Exercise the client as a child of the real shell in
+`tests/e2e_local_execution.sh`. No claim about Claude Code or Codex delivery.
+On Linux, start one service per recipient session under a separate UID.
+Use two host-created Unix stream listeners with protected parent directories
+and distinct operator and recipient UIDs. Check
+[peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)
+on both ends against host configuration via a safe Rust API. Bind the accepted
+connection to its listener role and that session. Reject shared identities,
+missing credentials and cross-role requests. The worker inherits neither
+channel. The host resolves control-side snapshot identifiers from its own
+approved inventory. No raw dataset travels in a request.
+
+Use one big-endian u32 length followed by a UTF-8 JSON object per direction.
+Limit each encoded frame to 2 MiB before allocation, then enforce the smaller
+decoded limits. Reject zero length, duplicate keys, invalid UTF-8, incomplete
+frames and unknown fields. One exchange per connection. Set a one-second
+deadline for each frame transfer independent of the job deadline. Never print
+a partial response. Set an initial global limit of four active jobs and
+sixteen sessions. These are trial limits, subject to the same success tests.
 
 **Load.** Accept one regular public file through a trusted opened snapshot or one
 bounded literal. Require a coherent immutable copy and validate its exact digest
@@ -195,8 +220,13 @@ subtree before untrusted code starts. Trial 32 processes, 128 MiB and 5 seconds.
 Cap concurrent jobs across host sessions. When full, return `run_busy` before
 spawn without queuing. Hold each slot until teardown is proven.
 Kill the subtree on cancellation, timeout, parent loss, open pipes or overflow.
-A separate supervisor must reap on host loss. Require proof of quiescence before
-reuse or release. Quarantine the session on cleanup failure. A binary's presence
+Run the supervisor as the trusted parent of all session services outside
+the job subtrees. It owns job slots and cgroups, admits a job before spawn,
+monitors service death, invokes `cgroup.kill` on abort and confirms
+`cgroup.events` reports `populated 0` plus child reaping before freeing a slot
+or permitting release. On supervisor loss, close sessions without release.
+On restart reconcile all owned subtrees before accepting work. A surviving job
+or unverifiable cleanup fails the backend gate. A binary's presence
 or the current macOS Seatbelt profile is insufficient. Keep macOS native R off
 pending equivalent tests. H and B apply on existing supported platforms.
 
@@ -221,6 +251,7 @@ current CLI split. Arrows mean "calls". New files are proposals.
 | H | `src/lib.rs` policy and rendering → `src/extract.rs` hook projection → `src/extract/script.rs` shared budgets and origin → `src/extract/decompose.rs` lexical spans and typed stops. `src/supervise.rs` keeps its independent deadline. |
 | B | `src/broker.rs` authorization, audit and commit → new `src/release.rs` result preparation → `src/derived.rs` source comparisons and registry, `src/broker_output.rs` shared stream views. Neither checker publishes results. |
 | R | New `src/runner/mod.rs` owns state machine and error mapping → `runner/session.rs` host channel, pinning and revocation, `runner/facts.rs` fixed reducer, `runner/linux.rs` confinement and job lifecycle, `release.rs` stream checks only. Set `required-features = ["local-runner"]` on `src/bin/veil-runner.rs` in Cargo and keep `default-run = "veil"`. |
+| Host | `src/bin/veil-runner.rs` selects request client or service startup. New `src/runner/supervisor.rs` manages service processes and slots → `runner/linux.rs` for job cleanup. `runner/session.rs` owns both authenticated frame directions. |
 | Integration | `src/main.rs`, `src/cli.rs` and `src/operator.rs` expose capability in doctor only. `operator.json` and `README.md` describe supported commands and limits. Adapter bypasses neither hooks nor existing tool checks. No hook dispatch by command prefix. |
 
 ### Contracts and threats
@@ -256,7 +287,7 @@ means no result. H uses existing deny, warn and logging rules.
 | decompose | `Syntax → shell_syntax`, `Depth → shell_depth`, `Inline → inline_segments`, `File → script_segments` |
 | script | `Total → script_total_segments`, `Work → script_work_bytes`, `Probes → script_probes`. Overflow maps to the charged limit. Existing unreadable and traversal failures stay distinct. |
 | release and broker | `Copy → broker_output_copy`, `Incomplete → broker_output_unverified`, `InvalidText / Hit → broker_output_denied`, `Limit → broker_output_too_large`, `Audit → broker_audit_failed`, `Registry → broker_derived_registry_failed` |
-| session | `Frame → run_invalid`, `Unauthorized → run_denied`, `Version → run_stale`, `Full → run_busy`, `Disconnected → run_cancelled` |
+| session | `Frame → run_invalid`, `Unauthorized / RevokedGrant → run_denied`, `Version → run_stale`, `Full → run_busy`, `Disconnected / TransferTimeout → run_cancelled` |
 | facts | `Input / Format / Capacity → run_fact_unavailable` on operator side only. An invalid grant is `run_denied`. |
 | linux | `Unsupported / Setup → run_unavailable`, `Start / Pipe / Exit → run_failed`, `Timeout → run_timeout`, `Teardown → run_uncontained` |
 | runner | `Overflow → run_limit`, `Text / Detector → run_withheld`, `Audit → run_audit_failed`, `Internal → run_failed`. Cleanup failure takes precedence. |
@@ -269,11 +300,16 @@ means no result. H uses existing deny, warn and logging rules.
 | H2 unit + binary | C02/T02, C03/T03 | Multi-command lines, quotes, nested groups with many separators, depth + sibling, substitutions, final trap action, repeated files, collected writes and each work limit ±1 → correct first stop, sibling retained, no crash or timeout. Four files of 1,024 echoes fit. One more file with a single echo hits the shared limit. Verify `dynamic_args` blocks opaque tails under deny, audits only under warn and permits under allow. A protected prefix read still blocks under `default = "deny"`. Existing oversized-file behavior unchanged. |
 | H3 differential | C04/T04 | Pre-change in-range corpus, assignments, redirects, cwd, warn, malformed scripts and realistic installer shapes → same verdicts and public fields, more precise reasons. Feed synthetic payloads only. Never execute installers. |
 | B1 direct + socket | C05/T05 | Synthetic raw memo on stdout, stderr, split in both orders and whitespace joins, nonzero exits, source race, gap, invalid text or overflow → no copied bytes or registration. Clean summary, warning, empty streams and clean 16 MiB combined pass unchanged. |
-| B2 integration | C06/T06 | Fail final audit, tear append just before LF then retry, replay cross-session, skip one file, disconnect after commit → no unauthorized later Read. Test clean stdout and new file eligibility separately at exits 0, 1 and 2. |
+| B2a integration | C06/T06 | Fail final audit → `broker_audit_failed`, no new record, later Read denied. |
+| B2b integration | C06/T06 | Tear just before LF then append another valid record → `broker_derived_registry_failed` for the first, only the second grants Read after restart. |
+| B2c socket | C06/T06 | Disconnect after commit → no delivery claim, authorized same-session Read still succeeds. Foreign session denied unless persisted. |
+| B2d integration | C06/T06 | Mix new, pre-existing, unreadable and rejected files. At exits 0/1 register only eligible new files. At 2 register no files. Preserve clean stdout eligibility at all three exits and return only applicable fixed notices. |
 | R1 unit + host | C07/T07, C08/T08 | Replay A, edit live path with preserved size/time, refresh B, change image, evict, revoke mid-run, restart host → pinned A until refresh, B only by new handle, stale requests refused and no late release. |
 | R2 integration | C09/T09 | 42 records and a private canary → Bash prints `Rows: 42` only. Empty → 0. Invalid, oversized, unapproved, foreign or filtered requests yield no fact. |
 | R3 Linux e2e | C10/T10, C11/T11 | Real long script plus probes of ambient inputs, sibling scratch, networking, held pipes, detached child, crash, host loss, cancellation and overflow → useful public success, zero forbidden access and zero surviving descendants. |
-| R4 harness e2e | C12/T12, C13/T13 | Stage and replay a 300-command literal. Try a recipient control call, revoke a grant during audit, saturate job slots, split a finding, fail audit, truncate a frame, disable the backend and forge a marker → only approved complete results, no denied canary in client, logs, artifacts or subsequent Reads, no fallback launch. |
+| R4a shell e2e | C12/T12 | Stage and replay a 300-command literal → complete expected output. Split finding → `run_withheld`. Audit failure → `run_audit_failed`. Truncated response → no client bytes. |
+| R4b shell e2e | C08/T08, C13/T13 | Recipient control request or revoked grant during audit → `run_denied`. Expired script → `run_stale`. Fifth concurrent job → `run_busy`. Unavailable backend with forged marker → `run_unavailable`, zero fallback starts. |
+| R4c Linux e2e | C11/T11, C12/T12 | Kill session service under load → no result, empty subtree and slot recovery. Lose supervisor → no release or new jobs until reconciliation. Unverified teardown → `run_uncontained`. For every denial check client, logs, artifacts and later Reads for zero private canaries. |
 
 ### Build order and stop conditions
 
@@ -291,7 +327,7 @@ work. Depend only on the inputs named in each row.
 | D7 · .6 | D5 Cargo feature and runner module, Linux host → tested isolation backend | I10–11, real R3. Leave disabled on any failure |
 | D8 · .7 | D3, D5–7 → feature-gated service | I05, I08–13, R2 real Bash report and R4 protocol checks |
 | D9 · .8 | D8 plus benchmark target from D2 → compare warm and cold | I07–08, measured limits below |
-| D10 · .9 | D9 → opt-in adapter, doctor, docs and end-to-end script | I12–13, actual R3–4 on the named host and a receiving harness |
+| D10 · .9 | D9 → opt-in adapter, doctor, docs and end-to-end script | I12–13, independent verifier reruns R3–4 on Linux with the plain-shell receiver at the candidate revision |
 
 **Measure before keeping complexity.** Register `benches/local_execution.rs`
 in Cargo with `harness = false`. Keep `hook` available in the default build and
