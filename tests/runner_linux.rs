@@ -1,0 +1,54 @@
+#![cfg(all(feature = "local-runner", target_os = "linux", target_arch = "x86_64"))]
+use std::{
+    fs,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use veil::runner::{Error, linux::Backend, supervisor::Supervisor};
+
+#[test]
+#[ignore = "requires an isolated Linux host with a private delegated subtree"]
+fn native_worker_is_confined_and_reaped() {
+    let image = std::env::var("VEIL_TEST_IMAGE").expect("operator-provisioned image");
+    let root = std::env::var("VEIL_TEST_CGROUP").expect("private cgroup");
+    let private = std::env::var("VEIL_TEST_PRIVATE").expect("private synthetic file");
+    let digest = blake3::hash(&fs::read("/usr/bin/bwrap").unwrap());
+    let host = Supervisor::default();
+    let lease = host.session().unwrap();
+    let backend = Backend::open(Path::new(&image), Path::new(&root), digest.as_bytes()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let run = |script: &str| backend.run(&lease, script.as_bytes(), b"42\n", &cancel);
+    let script = format!(
+        "{}read -r count; printf 'Rows: %s\\n' \"$count\"; echo warning >&2",
+        "echo public >/work/report\n".repeat(300)
+    );
+    let output = run(&script).expect("real native workload");
+    assert_eq!(output.stdout, b"Rows: 42\n");
+    assert_eq!(output.stderr, b"warning\n");
+    let checks = format!(
+        "if [[ -r {private} || -e /work/report || -e /proc/1 || -e /dev/tty || -n $HOME || -n $VEIL_BROKER_SOCKET ]]; then exit 1; fi\nif (echo data >/job/main.sh) 2>/work/error; then exit 2; fi\nif (echo data >/dev/tcp/127.0.0.1/1) 2>/work/error; then exit 3; fi\nprintf ok"
+    );
+    assert_eq!(run(&checks).unwrap().stdout, b"ok");
+    assert_eq!(run("exit 2").unwrap_err(), Error::Failed);
+    assert_eq!(
+        run("while :; do echo oversized; done").unwrap_err(),
+        Error::Limit
+    );
+    assert_eq!(run("while :; do :; done").unwrap_err(), Error::Timeout);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel.store(true, Ordering::Release);
+        });
+        assert_eq!(run("while :; do :; done").unwrap_err(), Error::Cancelled);
+    });
+    cancel.store(false, Ordering::Release);
+    assert_eq!(run("echo recovered").unwrap().stdout, b"recovered\n");
+    for index in 0..4 {
+        let events =
+            fs::read_to_string(Path::new(&root).join(format!("job-{index}/cgroup.events")))
+                .unwrap();
+        assert!(events.lines().any(|line| line == "populated 0"));
+    }
+}

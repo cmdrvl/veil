@@ -86,6 +86,40 @@ jobs:
       - name: Prove the derived registry under Seatbelt
         run: cargo test --locked --test derived
 
+  linux-local-runner:
+    name: linux-local-runner
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and check the local runner
+        run: |
+          cargo clippy --locked --all-targets --features local-runner -- -D warnings
+          cargo test --locked --features local-runner --lib runner::
+          cargo test --locked --features local-runner --test runner_linux --no-run --message-format=json | jq -r 'select(.target.name=="runner_linux" and .executable!=null) | .executable' > "$RUNNER_TEMP/test-bin"
+      - name: Run Bash inside a private cgroup and minimal image
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap
+          image="$RUNNER_TEMP/veil-image"
+          group="/sys/fs/cgroup/veil-ci"
+          sudo mkdir -p "$image/bin" "$image/work" "$image/job" "$group"
+          sudo install -m 0555 /bin/bash "$image/bin/bash"
+          for lib in $(ldd /bin/bash | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}'); do
+            sudo install -D -m 0555 "$lib" "$image$lib"
+          done
+          sudo touch "$image/job/main.sh"
+          echo '+memory +pids' | sudo tee "$group/cgroup.subtree_control"
+          printf 'private-canary\n' > "$RUNNER_TEMP/private.txt"
+          sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE="$image" VEIL_TEST_CGROUP="$group" VEIL_TEST_PRIVATE="$RUNNER_TEMP/private.txt" "$(cat "$RUNNER_TEMP/test-bin")" --ignored --test-threads=1
+
   linux-landlock-sandbox:
     name: linux-landlock-sandbox
     runs-on: ubuntu-latest

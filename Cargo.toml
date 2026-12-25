@@ -12,7 +12,7 @@ keywords = ["ai", "security", "hooks", "privacy", "cli"]
 categories = ["command-line-utilities"]
 
 [features]
-local-runner = ["dep:getrandom", "dep:rustix"]
+local-runner = ["dep:getrandom", "dep:rustix", "dep:seccompiler"]
 proptest = ["dep:proptest"]
 
 [[bin]]
@@ -25,7 +25,7 @@ boundary-detectors = { git = "https://github.com/cmdrvl/boundary-detectors", rev
 clap = { version = "4.5.39", features = ["derive"] }
 getrandom = { version = "=0.4.3", optional = true }
 libc = "0.2.191"
-rustix = { version = "=1.1.6", features = ["fs", "net"], optional = true }
+rustix = { version = "=1.1.6", features = ["fs", "net", "event", "process", "pipe"], optional = true }
 proptest = { version = "=1.12.0", optional = true, default-features = false, features = ["std"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
@@ -67,6 +67,9 @@ harness = false
 
 [dev-dependencies]
 spine-rules = { git = "https://github.com/cmdrvl/spine-rules" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+seccompiler = { version = "=0.5.0", optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 landlock = "=0.4.8"
