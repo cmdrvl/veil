@@ -52,23 +52,31 @@ nesting. This explains the 64/65 echo boundary. It does not diagnose every
 installer failure. Conditional-directory and git resolution stay with bd-0w7.
 
 - Keep 64 inline segments. Trial **1,024 per shell file and 4,096 across all file
-  occurrences in one hook call**. Charge substitutions, stored code and nested
-  files to the applicable counters. Never reset the shared allowance on recursion,
-  collected writes or duplicate references. Preserve depth 8 for decomposition,
-  depth 3 for script traversal, 16 scripts, 256 KiB per file and 1 MiB total.
+  occurrences in one hook call**. Count nonblank lexical segments before expansion,
+  including assignment-only statements. Substitutions, shell wrappers and stored
+  actions share the enclosing allowance. Propagate a budget stop out of
+  `read_stored_code` even on the final action. Only a shell file gets the larger
+  local limit. Keep 64 for command strings extracted from other languages and
+  charge file-derived strings to the shared total. Charge each file occurrence,
+  including collected writes and duplicate references. Preserve depth 8 for
+  decomposition, depth 3 for traversal, 16 scripts, 256 KiB per file and 1 MiB total.
 - Charge before allocating or probing. Trial additional file-work ceilings of
   8 MiB cumulative tokenized plus expanded bytes and 16,384 path-resolution
-  attempts across that call. Include nested scans, intermediate expansions and
-  failed probes. Check arithmetic. Stop spending an exhausted budget. Preserve
+  attempts across that call. Include nested scans, intermediate expansions,
+  assignment copies and failed probes. Bound the scanner itself. Today `scan`
+  builds the whole vector before `take_segment`, and `end_segment` copies the
+  scope stack even for blanks. Avoid multiplying nesting by separator count.
+  Check arithmetic. Stop spending an exhausted budget. Preserve
   later siblings on a local depth cut. Retain the supervisor deadline as a backstop.
 - Track one-based source line and byte offset through lexical spans. Report the
   first uninspected site, reason, limit and safe next step without quoting source.
   A typical message is `script_segments: build.sh, line 1025, limit 1024. Split the script or
   use the configured isolated runner.` Use a safe label and omit an unavailable
   location on generated text. Never invent a line. Keep `origin=script` and
-  `dynamic_path_unresolvable` for opaque tails. Distinguish recognized reads
-  (`direct_read`) and existing size/inspection decisions under their own policies.
-- Avoid cloning and normalizing every single-word assignment per command solely
+  `dynamic_path_unresolvable` for file tails. Honor `policy.dynamic_args` for
+  opaque text independently of the policy for recognized reads (`direct_read`)
+  and existing size/inspection decisions.
+- Avoid cloning and normalizing every assigned value per command solely
   to populate unused fallback paths. Restrict this change to the internal shell
   file hook route, after equivalence and cost comparison. Preserve public extraction
   APIs, variable expansion, cwd, redirects, collected writes and actual path checks.
@@ -245,7 +253,7 @@ means no result. H uses existing deny, warn and logging rules.
 | ID and kind | Contract / threat | Input → required result |
 | --- | --- | --- |
 | H1 binary | C01/T01 | Inline 64/65, files 64/65/70/300/1024/1025 echoes under deny → only inline 65 and file 1025 hit limits. Protected last at 65/300/1024 → direct read. Move the existing opaque regression to 1025 and add the direct cases. |
-| H2 unit + binary | C02/T02, C03/T03 | Multi-command lines, quotes, depth + sibling, substitutions, stored code, repeated files, collected writes and each work limit ±1 → correct first stop, no uninspected allow under deny for opaque tails, sibling retained. Existing oversized-file behavior unchanged. |
+| H2 unit + binary | C02/T02, C03/T03 | Multi-command lines, quotes, nested groups with many separators, depth + sibling, substitutions, final trap action, repeated files, collected writes and each work limit ±1 → correct first stop, sibling retained, no crash or timeout. Four files of 1,024 echoes fit. One more file with a single echo hits the shared limit. Verify `dynamic_args` blocks opaque tails under deny, audits only under warn and permits under allow. A protected prefix read still blocks under `default = "deny"`. Existing oversized-file behavior unchanged. |
 | H3 differential | C04/T04 | Pre-change in-range corpus, assignments, redirects, cwd, warn, malformed scripts and realistic installer shapes → same verdicts and public fields, more precise reasons. Feed synthetic payloads only. Never execute installers. |
 | B1 direct + socket | C05/T05 | Synthetic raw memo on stdout, stderr, split in both orders and whitespace joins, nonzero exits, source race, gap, invalid text, limit ±1 → no copied bytes or registration. A clean authorized summary with empty stderr passes. |
 | B2 integration | C06/T06 | Fail final audit, tear append, replay cross-session, deny one file, disconnect after commit → no unauthorized later Read. Clean committed stdout and eligible file retain their intended scope. |
@@ -280,9 +288,14 @@ Include failures. Keep case IDs and coarse times in end-to-end logs, never bodie
 Separate staging, grant creation, authorization, spawn, execution, capture, scan
 and audit. Time the receiving client as well.
 
-- H compares D1 against D2 on 64/70/300/1024 commands, plain, assignment-heavy,
-  nested and over-limit. Keep the optimization only for ≥20% improvement in
-  assignment-heavy p95 or peak RSS with ≤10% plain p95 regression.
+- H compares D1 against D2 on 64/70/300/1024 segments, plain, assignment-heavy,
+  nested and over-limit. Count assignments in each size. Time the hook route
+  and measure worker RSS. Use matched completed work for the speed gate.
+  Require both variants to finish eight short assignments followed by plain
+  echoes at each size. Also test files where half the segments are assignments.
+  Report newly completed inspections
+  separately when D1 hits the probe cap. Keep the optimization only for ≥20%
+  improvement in assignment-heavy p95 or peak RSS with ≤10% plain p95 regression.
 - R compares cold load + run against pinned replay for 4/256 KiB scripts and
   empty/4/64 KiB output. Require zero live script or protected source opens on
   replay, ≤1 ms p95 lookup plus authorization for 4 KiB, ≥20% lower staging plus
