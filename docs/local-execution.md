@@ -265,7 +265,7 @@ each contract prevents. Tests below are implementation requirements.
 | C02 | I02 Charge all file work once per occurrence under shared ceilings. | T02 Nested scans or expansion multiply work before the segment counter. |
 | C03 | I03 Preserve opaque tails, type each stop, keep inspectable siblings. | T03 One local depth error hides an independent protected read. |
 | C04 | I04 Within old bounds preserve policy outcomes and public projections. | T04 An assignment optimization silently changes a redirect or cwd. |
-| C05 | I05 Full eligible result passes both stream and applicable source checks before any byte returns. | T05 A denied copy escapes on stderr, in joins or on failure. |
+| C05 | I05 Full eligible result passes both stream and applicable source checks before any byte returns. | T05 A denied copy escapes on stderr, in joins or on failure. B1a–d distinguish `broker_output_copy`, `broker_output_unverified`, `broker_output_denied` and `broker_output_too_large`. |
 | C06 | I06 Only authorized complete records grant later reads. | T06 Failed audit, torn append or another session grants new access. |
 | C07 | I07 A handle always selects exactly the staged version. | T07 Same-size edit, symlink substitution or eviction reuses clearance. |
 | C08 | I08 Check authority on entry and at release. | T08 A revoked grant survives a long job. |
@@ -299,7 +299,11 @@ means no result. H uses existing deny, warn and logging rules.
 | H1 binary | C01/T01 | Inline 64/65, files 64/65/70/300/1024/1025 echoes under deny → only inline 65 and file 1025 hit limits. Protected last at 65/300/1024 → direct read. Move the existing opaque regression to 1025 and add the direct cases. |
 | H2 unit + binary | C02/T02, C03/T03 | Multi-command lines, quotes, nested groups with many separators, depth + sibling, substitutions, final trap action, repeated files, collected writes and each work limit ±1 → correct first stop, sibling retained, no crash or timeout. Four files of 1,024 echoes fit. One more file with a single echo hits the shared limit. Verify `dynamic_args` blocks opaque tails under deny, audits only under warn and permits under allow. A protected prefix read still blocks under `default = "deny"`. Existing oversized-file behavior unchanged. |
 | H3 differential | C04/T04 | Pre-change in-range corpus, assignments, redirects, cwd, warn, malformed scripts and realistic installer shapes → same verdicts and public fields, more precise reasons. Feed synthetic payloads only. Never execute installers. |
-| B1 direct + socket | C05/T05 | Synthetic raw memo on stdout, stderr, split in both orders and whitespace joins, nonzero exits, source race, gap, invalid text or overflow → no copied bytes or registration. Clean summary, warning, empty streams and clean 16 MiB combined pass unchanged. |
+| B1a direct + socket | C05/T05 | Detector-clear protected memo on either channel or split in both orders with and without seam whitespace, including nonzero exit → `broker_output_copy`. |
+| B1b direct + socket | C05/T05 | Source race or incomplete enumeration with clean text → `broker_output_unverified`. |
+| B1c direct + socket | C05/T05 | Invalid UTF-8, NUL, detector failure or hit → `broker_output_denied`. |
+| B1d direct + socket | C05/T05 | Combined 16 MiB + 1 byte → `broker_output_too_large`. For every B1 denial require exit 126, no tool bytes or new registration. |
+| B1e direct + socket | C05/T05 | Clean summary, warning, empty streams and clean 16 MiB combined with complete coverage → unchanged channels and exit status. |
 | B2a integration | C06/T06 | Fail final audit → `broker_audit_failed`, no new record, later Read denied. |
 | B2b integration | C06/T06 | Tear just before LF then append another valid record → `broker_derived_registry_failed` for the first, only the second grants Read after restart. |
 | B2c socket | C06/T06 | Disconnect after commit → no delivery claim, authorized same-session Read still succeeds. Foreign session denied unless persisted. |
@@ -308,7 +312,7 @@ means no result. H uses existing deny, warn and logging rules.
 | R2 integration | C09/T09 | 42 records and a private canary → Bash prints `Rows: 42` only. Empty → 0. Invalid, oversized, unapproved, foreign or filtered requests yield no fact. |
 | R3 Linux e2e | C10/T10, C11/T11 | Real long script plus probes of ambient inputs, sibling scratch, networking, held pipes, detached child, crash, host loss, cancellation and overflow → useful public success, zero forbidden access and zero surviving descendants. |
 | R4a shell e2e | C12/T12 | Stage and replay a 300-command literal → complete expected output. Split finding → `run_withheld`. Audit failure → `run_audit_failed`. Truncated response → no client bytes. |
-| R4b shell e2e | C08/T08, C13/T13 | Recipient control request or revoked grant during audit → `run_denied`. Expired script → `run_stale`. Fifth concurrent job → `run_busy`. Unavailable backend with forged marker → `run_unavailable`, zero fallback starts. |
+| R4b shell e2e | C07/T07, C08/T08, C13/T13 | Recipient control request, expired grant or revocation during audit → `run_denied`. Replay the old script handle after explicit refresh → `run_stale`. Fifth concurrent job → `run_busy`. Unavailable backend with forged marker → `run_unavailable`, zero fallback starts. |
 | R4c Linux e2e | C11/T11, C12/T12 | Kill session service under load → no result, empty subtree and slot recovery. Lose supervisor → no release or new jobs until reconciliation. Unverified teardown → `run_uncontained`. For every denial check client, logs, artifacts and later Reads for zero private canaries. |
 
 ### Build order and stop conditions
