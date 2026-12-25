@@ -101,6 +101,8 @@ jobs:
         run: |
           cargo clippy --locked --all-targets --features local-runner -- -D warnings
           cargo test --locked --features local-runner --lib runner::
+          cargo test --locked --features local-runner --test runner_protocol
+          cargo test --locked --features local-runner --test runner_protocol --no-run --message-format=json | jq -r 'select(.target.name=="runner_protocol" and .executable!=null) | .executable' > "$RUNNER_TEMP/protocol-bin"
           cargo test --locked --features local-runner --test runner_linux --no-run --message-format=json | jq -r 'select(.target.name=="runner_linux" and .executable!=null) | .executable' > "$RUNNER_TEMP/test-bin"
       - name: Run Bash inside a private cgroup and minimal image
         shell: bash
@@ -122,6 +124,8 @@ jobs:
           /usr/bin/bwrap --version
           sudo /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --new-session --die-with-parent --cap-drop ALL --clearenv --setenv PATH /bin --setenv LC_ALL C --ro-bind "$image" / --size 8388608 --tmpfs /work --chdir /work -- /bin/bash --noprofile --norc -c 'printf "ready\\n"'
           sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE="$image" VEIL_TEST_CGROUP="$group" VEIL_TEST_PRIVATE="$RUNNER_TEMP/private.txt" "$(cat "$RUNNER_TEMP/test-bin")" --ignored --test-threads=1
+          sudo install -m 0555 target/debug/veil-runner /var/lib/veil-client
+          sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE="$image" VEIL_TEST_CGROUP="$group" VEIL_TEST_CLIENT=/var/lib/veil-client "$(cat "$RUNNER_TEMP/protocol-bin")" --ignored --test-threads=1
 
   linux-landlock-sandbox:
     name: linux-landlock-sandbox

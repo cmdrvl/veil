@@ -40,6 +40,18 @@ fn screen(scanner: &BrokerOutputScanner, bytes: &[u8]) -> Result<(), Failure> {
     Ok(())
 }
 
+#[cfg(all(feature = "local-runner", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn screen_result(
+    scanner: &BrokerOutputScanner,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<(), Failure> {
+    visit_streams(stdout, stderr, |bytes| {
+        screen(scanner, bytes)?;
+        Ok(true)
+    })
+}
+
 fn candidate(bytes: &[u8]) -> Candidate {
     Candidate {
         digest: boundary_detectors::hash_match(bytes),

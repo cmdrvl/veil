@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const MAX_SCRIPT: usize = 256 * 1024;
 const MAX_SCRIPTS: usize = 16;
-const MAX_FRAME: usize = 2 * 1024 * 1024;
+pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 const TRANSFER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,7 +39,7 @@ pub struct Channels {
 }
 
 impl Channels {
-    fn role(&self, uid: Option<u32>) -> Result<Role, Error> {
+    pub(super) fn role(&self, uid: Option<u32>) -> Result<Role, Error> {
         if self.operator == self.recipient
             || self.operator == self.service
             || self.recipient == self.service

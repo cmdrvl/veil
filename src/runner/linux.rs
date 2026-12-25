@@ -14,7 +14,7 @@ use rustix::fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_setfl, me
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
 
 const BWRAP: &str = "/usr/bin/bwrap";
-const LIMIT: usize = 64 * 1024;
+const LIMIT: usize = super::MAX_RESULT;
 const WALL: Duration = Duration::from_secs(5);
 const JOBS: usize = 4;
 
@@ -180,6 +180,17 @@ impl Backend {
         input: &[u8],
         cancelled: &AtomicBool,
     ) -> Result<Output, Error> {
+        self.execute(lease, script, input, cancelled, None)
+    }
+
+    pub(super) fn execute(
+        &self,
+        lease: &Lease,
+        script: &[u8],
+        input: &[u8],
+        cancelled: &AtomicBool,
+        client: Option<&std::os::unix::net::UnixStream>,
+    ) -> Result<Output, Error> {
         let job = lease.job()?;
         let mut selected = None;
         for group in &self.groups {
@@ -196,7 +207,7 @@ impl Backend {
         if !empty(group)? {
             return Err(Error::Uncontained);
         }
-        let result = self.launch(group, script, input, cancelled);
+        let result = self.launch(group, script, input, cancelled, client);
         clear(group)?;
         if matches!(result, Err(Error::Uncontained)) {
             return Err(Error::Uncontained);
@@ -211,6 +222,7 @@ impl Backend {
         script: &[u8],
         input: &[u8],
         cancelled: &AtomicBool,
+        client: Option<&std::os::unix::net::UnixStream>,
     ) -> Result<Output, Error> {
         if cancelled.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
@@ -237,7 +249,7 @@ impl Backend {
                 "--chdir", "/work", "--seccomp", "4", "--", "/bin/bash", "--noprofile", "--norc", "/job/main.sh"])
             .stdin(Stdio::from(input)).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|_| Error::Unavailable)?;
-        let result = capture(&mut child, group, cancelled);
+        let result = capture(&mut child, group, cancelled, client);
         if result.is_err() {
             let _ = child.kill();
             clear(group)?;
@@ -267,7 +279,12 @@ fn sealed(bytes: &[u8]) -> Result<File, Error> {
 }
 /// Read both pipes under the same cap. A finished leader with a still-open
 /// pipe or a surviving descendant cannot commit a result.
-fn capture(child: &mut Child, group: &Path, cancelled: &AtomicBool) -> Result<Output, Error> {
+fn capture(
+    child: &mut Child,
+    group: &Path,
+    cancelled: &AtomicBool,
+    client: Option<&std::os::unix::net::UnixStream>,
+) -> Result<Output, Error> {
     let mut stdout = child.stdout.take().ok_or(Error::Failed)?;
     let mut stderr = child.stderr.take().ok_or(Error::Failed)?;
     fcntl_setfl(&stdout, OFlags::NONBLOCK).map_err(|_| Error::Failed)?;
@@ -280,7 +297,7 @@ fn capture(child: &mut Child, group: &Path, cancelled: &AtomicBool) -> Result<Ou
     let mut done = [false; 2];
     let mut buffer = [0; 8192];
     loop {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.load(Ordering::Acquire) || client.is_some_and(disconnected) {
             return Err(Error::Cancelled);
         }
         if Instant::now() >= deadline {
@@ -326,6 +343,16 @@ fn capture(child: &mut Child, group: &Path, cancelled: &AtomicBool) -> Result<Ou
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+pub(super) fn disconnected(client: &std::os::unix::net::UnixStream) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(client, PollFlags::HUP)];
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    !matches!(poll(&mut fds, Some(&timeout)), Ok(0))
 }
 
 /// A minimal Bash image needs file, memory, signal and process primitives.

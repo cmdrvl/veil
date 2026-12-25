@@ -19,6 +19,11 @@ proptest = ["dep:proptest"]
 name = "veil"
 path = "src/main.rs"
 
+[[bin]]
+name = "veil-runner"
+path = "src/bin/veil-runner.rs"
+required-features = ["local-runner"]
+
 [dependencies]
 blake3 = "1.8"
 boundary-detectors = { git = "https://github.com/cmdrvl/boundary-detectors", rev = "679d490964a58f2b0f0c2fbc8a51d05503143e04" }
