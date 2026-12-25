@@ -32,7 +32,7 @@ use evaluator::{
 };
 use extract::{
     CommandExtraction, ConfigWrite, Origin, PathExposure, RedirectTarget, STDIN_ARGUMENTS,
-    SUBSTITUTION, ScriptSource, WriteReach, extract_bash_commands, extract_read_or_grep_paths,
+    SUBSTITUTION, ScriptSource, WriteReach, extract_read_or_grep_paths,
 };
 use hook::parse_hook_input;
 use packs::PackRegistry;
@@ -447,12 +447,31 @@ fn extract_commands(hook_input: &HookInput) -> Vec<CommandExtraction> {
             extract_read_or_grep_paths(hook_input.tool, &hook_input.raw_args, &hook_input.cwd),
         )],
         ToolKind::Bash => command_from_raw_args(&hook_input.raw_args)
-            .map(|command| extract_bash_commands(&command, &hook_input.cwd))
+            .map(|command| extract::project_bash(&command, &hook_input.cwd, true).0)
             .unwrap_or_default(),
         // an MCP call has no commands: `evaluate_mcp` judges its arguments. A
         // write reads nothing: `guard_write` judges where it writes.
         ToolKind::Mcp | ToolKind::Write | ToolKind::Unknown => Vec::new(),
     }
+}
+
+/// Exercise both projections with the real hook policy in the benchmark.
+#[doc(hidden)]
+pub fn benchmark_hook_projection(
+    input: &HookInput,
+    config: &config::Config,
+    registry: &PackRegistry,
+    hook: bool,
+) -> (usize, bool, bool, bool) {
+    let command = command_from_raw_args(&input.raw_args).expect("Bash benchmark input");
+    let (commands, probes) = extract::project_bash(&command, &input.cwd, hook);
+    let opaque = commands.iter().any(|command| command.opaque);
+    let outcomes = evaluate_commands(input, config, registry, &commands);
+    let read = outcomes.iter().any(|outcome| {
+        outcome.reason_class == ReasonClass::DirectRead && would_deny(&outcome.decision)
+    });
+    let denied = select_decision(&outcomes).action == DecisionAction::Deny;
+    (probes, opaque, read, denied)
 }
 
 /// A well-formed call outside the supported tool set is a deliberate refusal,
@@ -1583,6 +1602,54 @@ mod tests {
         let outcomes = evaluate_commands(&hook_input, config, &registry, &commands);
 
         (select_decision(&outcomes), outcomes.len())
+    }
+
+    #[test]
+    fn shell_file_hook_projection_preserves_policy_and_public_fields() {
+        let root = unique_temp_dir("file-projection");
+        configure_repo(&root, &["data/**"]);
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::create_dir_all(root.join("work")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let (mut config, _) = config::load_config_in_home(&root, &root.join("home")).unwrap();
+        let input = HookInput {
+            protocol: HookProtocol::ClaudeCode,
+            tool: ToolKind::Bash,
+            tool_name: "Bash".to_owned(),
+            cwd: root.clone(),
+            session_id: None,
+            raw_args: json!({"command":"bash build.sh"}).to_string(),
+        };
+        let registry = PackRegistry::with_built_ins();
+        for script in [
+            "x='a b'; echo ok; cd work; cat ../data/secret",
+            "f=data/secret; echo ok > \"$f\"",
+            "f=data/secret; cat \"$f\"",
+            "p=notes; printf 'cat data/secret\\n' > child.sh; bash child.sh",
+            "name=notes; echo 'unterminated",
+            "a=data; echo \"$UNKNOWN\"",
+            "f=data; echo ok; bash -c 'cat data/secret'",
+        ] {
+            fs::write(root.join("build.sh"), script).unwrap();
+            let (mut public, _) = extract::project_bash("bash build.sh", &root, false);
+            let (internal, _) = extract::project_bash("bash build.sh", &root, true);
+            for mode in [config::PolicyMode::Deny, config::PolicyMode::Warn] {
+                config.policy.default = mode;
+                let decisions = |commands: &[CommandExtraction]| {
+                    evaluate_commands(&input, &config, &registry, commands)
+                        .into_iter()
+                        .map(|o| (o.path, o.reason_class, o.decision))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(decisions(&public), decisions(&internal), "{script}");
+            }
+            for command in &mut public {
+                if command.origin == Origin::Script {
+                    command.assigned_paths.clear();
+                }
+            }
+            assert_eq!(public, internal, "{script}");
+        }
     }
 
     #[test]

@@ -146,6 +146,10 @@ impl FileBudget {
         granted
     }
 
+    pub(super) fn probe_count(&self) -> usize {
+        self.probes.get()
+    }
+
     pub(super) fn probes_exhausted(&self) -> bool {
         self.probes_exhausted.get()
     }
@@ -388,6 +392,7 @@ impl SimpleCommand {
 pub(super) struct Run {
     segments: usize,
     file: bool,
+    skip_assignments: bool,
     budget: Option<std::rc::Rc<FileBudget>>,
     stop: Option<ShellStop>,
     pub(super) truncated: bool,
@@ -458,7 +463,28 @@ pub(super) fn decompose_bounded(
     budget: Option<std::rc::Rc<FileBudget>>,
     file: bool,
 ) -> (Vec<SimpleCommand>, Option<ShellStop>) {
+    project(command, env, budget, file, false)
+}
+
+pub(super) fn decompose_file(
+    command: &str,
+    env: &ShellEnv,
+    budget: std::rc::Rc<FileBudget>,
+    file: bool,
+    hook: bool,
+) -> (Vec<SimpleCommand>, Option<ShellStop>) {
+    project(command, env, Some(budget), file, hook)
+}
+
+fn project(
+    command: &str,
+    env: &ShellEnv,
+    budget: Option<std::rc::Rc<FileBudget>>,
+    file: bool,
+    skip_assignments: bool,
+) -> (Vec<SimpleCommand>, Option<ShellStop>) {
     let mut run = Run {
+        skip_assignments,
         env: env.clone(),
         vars: Vars::bounded(command, budget.clone()),
         budget,
@@ -481,6 +507,9 @@ pub(super) fn decompose_bounded(
     let assignments = run.assigned.iter().map(String::len).sum::<usize>();
     for simple in &mut commands {
         simple.lookup_changed = run.lookup_changed;
+        if run.skip_assignments {
+            continue;
+        }
         if let Some(budget) = &run.budget
             && !budget.bytes(assignments)
         {
@@ -520,6 +549,7 @@ pub(super) fn read_stored_code(
         vars: Vars::bounded(text, run.budget.clone()),
         budget: run.budget.clone(),
         file: run.file,
+        skip_assignments: run.skip_assignments,
         ..Run::default()
     };
     let mut commands = Vec::new();
@@ -702,7 +732,9 @@ fn script_body(
                 if let Some(pairs) = expand::assignment_words(&raw) {
                     for (name, written) in pairs {
                         let value = run.vars.value(&written, &run.env);
-                        if let Some(value) = &value {
+                        if !run.skip_assignments
+                            && let Some(value) = &value
+                        {
                             run.assigned.push(value.clone());
                         }
                         if run.vars.may_be_inherited(&written) {
@@ -776,8 +808,10 @@ fn script_body(
                 }
                 next
             });
-        run.assigned
-            .extend(prefix.iter().map(|(_, value)| value.clone()));
+        if !run.skip_assignments {
+            run.assigned
+                .extend(prefix.iter().map(|(_, value)| value.clone()));
+        }
         let saved = run.vars.scoped(&prefix);
         let line = (!writes.is_empty()).then(|| (out.len(), command.clone()));
         let doubted = run.doubted;

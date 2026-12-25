@@ -66,6 +66,7 @@ pub(super) struct Scripts {
     bytes: u64,
     written: Written,
     pub(super) budget: std::rc::Rc<super::decompose::FileBudget>,
+    pub(super) hook: bool,
 }
 
 impl Scripts {
@@ -357,8 +358,13 @@ fn shell_commands(
         home: env.home.clone(),
     };
 
-    let (commands, stop) =
-        super::decompose::decompose_bounded(text, &inner_env, Some(scripts.budget.clone()), file);
+    let (commands, stop) = super::decompose::decompose_file(
+        text,
+        &inner_env,
+        scripts.budget.clone(),
+        file,
+        scripts.hook,
+    );
     scripts
         .written
         .collect_bounded(&commands, cwd, Some(&scripts.budget));

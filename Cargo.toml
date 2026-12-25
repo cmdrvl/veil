@@ -54,6 +54,10 @@ opt-level = 3
 opt-level = 3
 
 [[bench]]
+name = "local_execution"
+harness = false
+
+[[bench]]
 name = "boundary_detectors_latency"
 harness = false
 

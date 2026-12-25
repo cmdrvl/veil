@@ -402,6 +402,29 @@ fn options_and_wrappers_do_not_hide_the_script() {
 }
 
 #[test]
+fn hook_elides_only_unused_file_assignments() {
+    let repo = repo("file-assignment");
+    let text = "a='notes.md q3-report.json'\nb=data/clients\necho ok\ncat \"$b/holdings.csv\"\n";
+    repo.write("build.sh", text);
+    let commands = veil::extract::extract_bash_commands("bash build.sh", &repo.root);
+    let echo = commands
+        .iter()
+        .find(|c| c.argv.first().is_some_and(|s| s == "echo"))
+        .unwrap();
+    for path in ["notes.md", "q3-report.json", "data/clients"] {
+        assert!(echo.assigned_paths.contains(&repo.root.join(path)));
+    }
+    assert!(
+        assert_denied(&repo, "bash build.sh")
+            .reason()
+            .contains("direct read")
+    );
+    assert_denied(&repo, "a=data/clients; echo \"$UNKNOWN\"");
+    repo.write("build.sh", "a=data/clients\necho \"$UNKNOWN\"\n");
+    assert_allowed(&repo, "bash build.sh");
+}
+
+#[test]
 fn a_shell_script_is_run_as_the_commands_it_holds() {
     let repo = repo("shell");
     repo.write(

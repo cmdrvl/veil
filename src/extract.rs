@@ -231,6 +231,14 @@ impl CommandExtraction {
 /// each with the paths it reads. A command that reads nothing is still listed:
 /// its words may name an authorized spine tool.
 pub fn extract_bash_commands(command: &str, cwd: &Path) -> Vec<CommandExtraction> {
+    project_bash(command, cwd, false).0
+}
+
+pub(crate) fn project_bash(
+    command: &str,
+    cwd: &Path,
+    hook: bool,
+) -> (Vec<CommandExtraction>, usize) {
     let env = ShellEnv {
         cwd: Some(cwd.to_path_buf()),
         home: home_directory(),
@@ -238,6 +246,7 @@ pub fn extract_bash_commands(command: &str, cwd: &Path) -> Vec<CommandExtraction
 
     let mut commands = Vec::new();
     let mut scripts = script::Scripts::default();
+    scripts.hook = hook;
 
     let (simple_commands, stop) = decompose::decompose_bounded(command, &env, None, false);
     // A script the string writes is read as written, not as it is on disk now.
@@ -274,7 +283,7 @@ pub fn extract_bash_commands(command: &str, cwd: &Path) -> Vec<CommandExtraction
         }
     }
 
-    commands
+    (commands, scripts.budget.probe_count())
 }
 
 fn home_directory() -> Option<String> {
