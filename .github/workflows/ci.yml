@@ -134,8 +134,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo bench --locked --features local-runner --bench local_execution --no-run --message-format=json | jq -r 'select(.target.name=="local_execution" and .executable!=null) | .executable' > "$RUNNER_TEMP/bench-bin"
-          sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE=/var/lib/veil-image VEIL_TEST_CGROUP=/sys/fs/cgroup/veil-ci /usr/bin/time -f 'peak_rss_kib=%M' "$(cat "$RUNNER_TEMP/bench-bin")" runner
+          runner_status=0
+          sudo env -i PATH=/usr/bin:/bin VEIL_TEST_IMAGE=/var/lib/veil-image VEIL_TEST_CGROUP=/sys/fs/cgroup/veil-ci /usr/bin/time -f 'peak_rss_kib=%M' "$(cat "$RUNNER_TEMP/bench-bin")" runner || runner_status=$?
           cargo bench --locked --bench boundary_detectors_latency
+          exit "$runner_status"
 
   linux-landlock-sandbox:
     name: linux-landlock-sandbox

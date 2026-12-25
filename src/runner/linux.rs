@@ -375,7 +375,29 @@ fn capture(
             }
         }
         if !progress {
-            std::thread::sleep(Duration::from_millis(1));
+            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+            // Let the kernel wake us for output instead of sleeping once per
+            // pipe buffer. Keep a short bound for cancellation and teardown.
+            let mut pipes = [
+                PollFd::new(&stdout, PollFlags::IN),
+                PollFd::new(&stderr, PollFlags::IN),
+            ];
+            let timeout = Timespec {
+                tv_sec: 0,
+                tv_nsec: 1_000_000,
+            };
+            match done {
+                [true, true] => std::thread::sleep(Duration::from_micros(100)),
+                [true, false] => {
+                    poll(&mut pipes[1..], Some(&timeout)).map_err(|_| Error::Failed)?;
+                }
+                [false, true] => {
+                    poll(&mut pipes[..1], Some(&timeout)).map_err(|_| Error::Failed)?;
+                }
+                [false, false] => {
+                    poll(&mut pipes, Some(&timeout)).map_err(|_| Error::Failed)?;
+                }
+            }
         }
     }
 }

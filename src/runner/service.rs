@@ -178,7 +178,9 @@ impl Host {
                 Err(_) => return Err(Error::AuditFailed),
             }
         }
-        let result = writeln!(file, "{record}").and_then(|_| file.sync_data());
+        // One O_DSYNC append commits the whole record before release.
+        let line = format!("{record}\n");
+        let result = file.write_all(line.as_bytes());
         file.unlock().map_err(|_| Error::AuditFailed)?;
         result.map_err(|_| Error::AuditFailed)
     }
@@ -396,6 +398,7 @@ fn open_host(
     let audit = OpenOptions::new()
         .append(true)
         .create_new(true)
+        .custom_flags(libc::O_DSYNC)
         .mode(0o600)
         .open(config.directory.join("audit.jsonl"))
         .map_err(|_| Error::Unavailable)?;
