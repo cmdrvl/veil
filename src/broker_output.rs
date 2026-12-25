@@ -64,24 +64,62 @@ impl BrokerOutputScanner {
         stdout: &[u8],
         stderr: &[u8],
     ) -> Result<Vec<Finding>, OutputTooLarge> {
-        let mut findings = self.scan(stdout)?;
-        findings.extend(self.scan(stderr)?);
-        if !findings.is_empty() || stdout.is_empty() || stderr.is_empty() {
-            return Ok(findings);
+        let mut findings = Vec::new();
+        visit_streams(stdout, stderr, |view| {
+            findings = self.scan(view)?;
+            Ok(findings.is_empty())
+        })?;
+        Ok(findings)
+    }
+}
+
+/// Visit each nonempty stream and each possible seam, allocating only one
+/// join at a time. The sum of lengths is at most five times the input.
+pub(crate) fn visit_streams<E>(
+    stdout: &[u8],
+    stderr: &[u8],
+    mut visit: impl FnMut(&[u8]) -> Result<bool, E>,
+) -> Result<(), E> {
+    for bytes in [stdout, stderr] {
+        if !bytes.is_empty() && !visit(bytes)? {
+            return Ok(());
         }
+    }
+    if !stdout.is_empty() && !stderr.is_empty() {
         for (first, second) in [(stdout, stderr), (stderr, stdout)] {
-            for joined in [
-                [first, second].concat(),
-                [first.trim_ascii_end(), second.trim_ascii_start()].concat(),
+            for (left, right) in [
+                (first, second),
+                (first.trim_ascii_end(), second.trim_ascii_start()),
             ] {
-                let found = self.scan(&joined)?;
-                if !found.is_empty() {
-                    return Ok(found);
+                if (!left.is_empty() || !right.is_empty()) && !visit(&[left, right].concat())? {
+                    return Ok(());
                 }
             }
         }
-        Ok(findings)
     }
+    Ok(())
+}
+
+#[test]
+fn stream_views_are_bounded_and_visit_each_join_once() {
+    let mut views = Vec::new();
+    visit_streams(b"a ", b" b", |bytes| {
+        views.push(bytes.to_vec());
+        Ok::<_, ()>(true)
+    })
+    .unwrap();
+    assert_eq!(
+        views,
+        [b"a ".as_slice(), b" b", b"a  b", b"ab", b" ba ", b" ba "]
+    );
+    assert!(views.iter().map(Vec::len).sum::<usize>() <= 5 * 4);
+    let mut count = 0;
+    visit_streams(b"", b"one", |_| {
+        count += 1;
+        Ok::<_, ()>(true)
+    })
+    .unwrap();
+    assert_eq!(count, 1);
 }
 
 impl Default for BrokerOutputScanner {

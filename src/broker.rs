@@ -24,7 +24,7 @@ use crate::audit::{
 };
 use crate::broker_output::{BrokerOutputScanner, MAX_BROKER_OUTPUT_BYTES};
 use crate::config::{self, Config};
-use crate::derived::{self, OutTargets, Sources, VeilState, Written};
+use crate::derived::{self, OutTargets, Sources, VeilState};
 use crate::sandbox::{marker, seatbelt};
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -97,6 +97,7 @@ struct BrokerContext {
     config: Config,
     cwd: PathBuf,
     session: String,
+    session_verified: bool,
     executables: BTreeMap<String, PathBuf>,
     scanner: BrokerOutputScanner,
     derived_path: PathBuf,
@@ -215,7 +216,7 @@ fn nothing_yet(error: &io::Error) -> bool {
 }
 
 impl BrokerContext {
-    fn load(session: String) -> io::Result<Self> {
+    fn load(session: String, session_verified: bool) -> io::Result<Self> {
         let cwd = env::current_dir()?;
         let config = config::load_config(&cwd)?;
         let path = env::var_os("PATH").unwrap_or_default();
@@ -230,6 +231,7 @@ impl BrokerContext {
             config,
             cwd,
             session,
+            session_verified,
             executables,
             scanner: BrokerOutputScanner::new(),
             derived_path: state_dir.join(derived::REGISTRY_FILE),
@@ -309,100 +311,48 @@ impl BrokerContext {
         };
 
         let output_bytes = stdout.len().saturating_add(stderr.len());
-        if output_bytes > MAX_BROKER_OUTPUT_BYTES {
-            let output_hash = hash_streams(&stdout, &stderr);
-            if self
-                .audit(
-                    &request.tool,
-                    &input_hash,
-                    &output_hash,
-                    output_bytes,
-                    "deny",
-                    Some("broker_output_too_large"),
-                    "protected",
-                    enforcement,
-                    origin,
-                )
-                .is_err()
-            {
-                return ToolResult::denied("broker_audit_failed");
-            }
-            return ToolResult::denied("broker_output_too_large");
-        }
-
-        let findings = match self.scanner.scan_streams(&stdout, &stderr) {
-            Ok(findings) => findings,
-            Err(_) => {
-                let output_hash = hash_streams(&stdout, &stderr);
-                if self
-                    .audit(
+        let output_hash = hash_streams(&stdout, &stderr);
+        let registry = derived::Registry::at(self.derived_path.clone());
+        let prepared = match crate::release::prepare(
+            &self.scanner,
+            &registry,
+            self.session_verified.then_some(self.session.as_str()),
+            &sources,
+            &targets,
+            (&stdout, &stderr),
+            exit_code,
+        ) {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                let code = failure.code();
+                let reason = match failure {
+                    crate::release::Failure::Hit(findings) => findings
+                        .iter()
+                        .map(|f| format!("{}:{}", f.rule_id, f.match_hash))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    _ => code.to_owned(),
+                };
+                return result_after_audit(
+                    self.audit(
                         &request.tool,
                         &input_hash,
                         &output_hash,
                         output_bytes,
                         "deny",
-                        Some("broker_output_too_large"),
+                        Some(&reason),
                         "protected",
                         enforcement,
                         origin,
-                    )
-                    .is_err()
-                {
-                    return ToolResult::denied("broker_audit_failed");
-                }
-                return ToolResult::denied("broker_output_too_large");
+                    ),
+                    code,
+                );
             }
         };
 
-        let output_hash = hash_streams(&stdout, &stderr);
-        if !findings.is_empty() {
-            let details = findings
-                .iter()
-                .map(|finding| {
-                    json!({
-                        "pack": format!("{:?}", finding.pack).to_ascii_lowercase(),
-                        "rule_id": finding.rule_id,
-                        "byte_span": finding.byte_span,
-                        "match_hash": finding.match_hash,
-                    })
-                })
-                .collect::<Vec<_>>();
-            let reason = findings
-                .iter()
-                .map(|finding| format!("{}:{}", finding.rule_id, finding.match_hash))
-                .collect::<Vec<_>>()
-                .join(",");
-            if self
-                .audit(
-                    &request.tool,
-                    &input_hash,
-                    &output_hash,
-                    output_bytes,
-                    "deny",
-                    Some(&reason),
-                    "protected",
-                    enforcement,
-                    origin,
-                )
-                .is_err()
-            {
-                return ToolResult::denied("broker_audit_failed");
-            }
-            return ToolResult {
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-                exit_code: 126,
-                error: Some(FrameError {
-                    code: "broker_output_denied".to_owned(),
-                    findings: Some(details),
-                }),
-                notes: Vec::new(),
-            };
-        }
-
         let record = derived::Record {
             hash: output_hash.clone(),
-            files: Vec::new(),
+            files: prepared.files,
             tool: request.tool.clone(),
             argv_hash: input_hash.clone(),
             session: self.session.clone(),
@@ -410,31 +360,23 @@ impl BrokerContext {
             ts: timestamp(),
             mac: String::new(),
         };
-        let notes = match self.register(record, &sources, &targets, &stdout, exit_code) {
-            Ok(notes) => notes,
-            Err(why) => {
-                if self
-                    .audit(
-                        &request.tool,
-                        &input_hash,
-                        &output_hash,
-                        output_bytes,
-                        "deny",
-                        Some("broker_derived_registry_failed"),
-                        "protected",
-                        enforcement,
-                        origin,
-                    )
-                    .is_err()
-                {
-                    return ToolResult::denied("broker_audit_failed");
-                }
-                return ToolResult {
-                    notes: vec![why],
-                    ..ToolResult::denied("broker_derived_registry_failed")
-                };
-            }
-        };
+        let notes = prepared.notes;
+        if registry.append(record).is_err() {
+            return result_after_audit(
+                self.audit(
+                    &request.tool,
+                    &input_hash,
+                    &output_hash,
+                    output_bytes,
+                    "deny",
+                    Some("broker_derived_registry_failed"),
+                    "protected",
+                    enforcement,
+                    origin,
+                ),
+                "broker_derived_registry_failed",
+            );
+        }
 
         if self
             .audit(
@@ -462,54 +404,7 @@ impl BrokerContext {
         }
     }
 
-    /// Appends the call's one record. Besides the hash of the whole output it
-    /// lists what a Read may later be allowed for: stdout and the files the
-    /// tool made under `--out`, each only if [`Sources::judge`] passes it.
-    /// Returns what to tell the caller about the rest.
-    fn register(
-        &self,
-        mut record: derived::Record,
-        sources: &Sources,
-        targets: &OutTargets,
-        stdout: &[u8],
-        exit_code: i32,
-    ) -> Result<Vec<String>, String> {
-        let registry = derived::Registry::at(self.derived_path.clone());
-        registry.check()?;
-
-        let mut notes = targets.notes.clone();
-        // 0 and 1 are a spine tool's two verdicts; past them it did not finish
-        // and what it left behind is not an output
-        let written = if matches!(exit_code, 0 | 1) {
-            targets.written()
-        } else {
-            if !targets.written().files.is_empty() {
-                notes.push(format!(
-                    "not registered as derived: the tool exited {exit_code}, so nothing it wrote is registered"
-                ));
-            }
-            Written::default()
-        };
-        notes.extend(written.notes.iter().cloned());
-
-        let candidates: Vec<&[u8]> = std::iter::once(stdout)
-            .chain(written.files.iter().map(|(_, bytes)| bytes.as_slice()))
-            .collect();
-        let verdicts = sources.judge(&self.scanner, &registry, &candidates);
-        let names = std::iter::once(None).chain(written.files.iter().map(|(path, _)| Some(path)));
-        for (name, verdict) in names.zip(verdicts) {
-            match (verdict, name) {
-                (Ok(digest), _) => record.files.push(digest),
-                (Err(why), Some(path)) => notes.push(derived::not_registered(path, &why)),
-                // a tool that printed nothing has nothing to be told about
-                (Err(_), None) if stdout.is_empty() => {}
-                (Err(why), None) => notes.push(format!("not registered as derived: stdout: {why}")),
-            }
-        }
-
-        registry.append(record)?;
-        Ok(notes)
-    }
+    // The result is prepared in release.rs before publication.
 
     /// The directory the tool runs in, with symlinks resolved before it is
     /// compared with the project directory.
@@ -636,7 +531,7 @@ pub fn run_broker_from_env() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .ok_or("broker socket path is missing")?;
     let session = env::var(BROKER_SESSION_ENV).map_err(|_| "broker session id is missing")?;
-    serve(&socket, BrokerContext::load(session)?)?;
+    serve(&socket, BrokerContext::load(session, true)?)?;
     Ok(())
 }
 
@@ -849,9 +744,12 @@ pub fn run_exec(
     } else {
         // the harness session, when it says: its Reads are what may use this
         // call's registry entry
-        let session =
-            derived::harness_session().unwrap_or_else(|| format!("direct-{}", std::process::id()));
-        let context = BrokerContext::load(session)?;
+        let session = derived::harness_session();
+        let verified = session.is_some();
+        let context = BrokerContext::load(
+            session.unwrap_or_else(|| format!("direct-{}", std::process::id())),
+            verified,
+        )?;
         context.process(request, "direct", "direct_exec")
     };
 
@@ -1416,6 +1314,7 @@ mod properties {
             config,
             cwd: case.to_path_buf(),
             session: "property".to_owned(),
+            session_verified: true,
             executables: BTreeMap::from([("shape".to_owned(), PathBuf::from("/bin/echo"))]),
             scanner: BrokerOutputScanner::new(),
             derived_path: case.join("derived.jsonl"),

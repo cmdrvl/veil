@@ -989,9 +989,13 @@ can unlock two things:
   call registers at most 256 files and 64 MiB. Inside a sandbox a brokered tool
   can write no file.
 
-Each of these is registered only if **all** of the following hold. Otherwise the
-output is still delivered, and `veil exec` says on standard error that it is
-`not registered as derived`, and why.
+Veil checks both streams before delivery, including both orders of concatenation
+with and without whitespace at the seam. A protected copy, a detector finding,
+invalid text or incomplete source comparison withholds both streams and prevents
+registration. These checks also apply on nonzero exits. A refused result uses
+exit 126. An individual rejected output file gets no read authority. The tool
+may already have written it to disk. Only stdout and eligible new files can
+earn read authority, and only if all of the following hold.
 
 - It is text of at most 16 MiB, and no output detector flags it.
 - It is not a copy of, and repeats no text of, a file veil would not show. veil
@@ -1001,11 +1005,11 @@ output is still delivered, and `veil exec` says on standard error that it is
   letters to lower case and collapses runs of whitespace. A shared run of 95
   characters is always caught; for output under 64 characters, a shared run of
   24 is. Shorter output is caught when it is a whole copy. A file whose bytes the
-  registry already holds does not count, so one report does not block the next.
+  registry holds for this session or explicitly persisted does not count.
 - veil could make that whole comparison. More than 10,000 files or 1 GiB to
   compare, more than 100,000 directory entries to walk, a file veil cannot read,
   or a file that changes while the tool runs, registers nothing. In a project
-  with more protected data than that, nothing is registered. A bare name pattern
+  with more protected data than that, the result is withheld. A bare name pattern
   such as `*.nport.xml` covers the whole project, so veil walks all of it (build
   output and dependencies included) from the directory that holds `.veil.toml`.
 

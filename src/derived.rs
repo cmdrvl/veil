@@ -41,7 +41,7 @@ use serde_json::json;
 
 use crate::allowlist::SafePathMatcher;
 use crate::audit::{ROTATE_BYTES, ROTATED_FILES, lock_in_time, rotate_if_full, rotated_path};
-use crate::broker_output::{BrokerOutputScanner, MAX_BROKER_OUTPUT_BYTES};
+use crate::broker_output::MAX_BROKER_OUTPUT_BYTES;
 use crate::config::{Config, PolicyMode, is_cmdrvl_config_protection_pattern, project_directory};
 use crate::evaluator::{EvaluationInput, PolicyMatchers, evaluate_access_with};
 use crate::extract::PathExposure;
@@ -569,9 +569,8 @@ impl Registry {
         Ok(contents)
     }
 
-    /// Every content hash some authentic record registers, whatever its
-    /// session. None when the registry is not to be trusted.
-    fn registered_digests(&self) -> HashSet<String> {
+    /// Only sources this caller already has authority to read are exempt.
+    fn registered_digests(&self, session: Option<&str>) -> HashSet<String> {
         let (Ok(()), Ok(Some(key))) = (self.check(), self.key()) else {
             return HashSet::new();
         };
@@ -584,7 +583,10 @@ impl Registry {
                 String::from_utf8_lossy(bytes)
                     .lines()
                     .filter_map(|line| serde_json::from_str::<Record>(line).ok())
-                    .filter(|record| authentic(&key, record))
+                    .filter(|record| {
+                        authentic(&key, record)
+                            && (record.persist || session == Some(record.session.as_str()))
+                    })
                     .flat_map(|record| record.files)
                     .collect::<Vec<_>>()
             })
@@ -902,108 +904,90 @@ impl Sources {
         }
     }
 
-    /// For each candidate, the content hash to register or why veil will not.
-    ///
-    /// stdout gets the same comparison as a file under `--out`: a tool can
-    /// print a file it reached through a list, and registering that would let
-    /// the protected original be read. A source whose content the registry
-    /// already holds passed this comparison itself, so repeating it refuses
-    /// nothing.
-    pub fn judge(
+    /// Compare all prepared views and files against each distinct source once.
+    /// A comparison gap invalidates the whole result, including earlier matches.
+    pub(crate) fn compare(
         &self,
-        scanner: &BrokerOutputScanner,
         registry: &Registry,
-        candidates: &[&[u8]],
-    ) -> Vec<Result<String, String>> {
-        let mut verdicts: Vec<Result<String, String>> = candidates
-            .iter()
-            .map(|candidate| self.screen(scanner, candidate))
-            .collect();
-
+        session: Option<&str>,
+        candidates: &mut [crate::release::Candidate],
+    ) -> Result<HashSet<usize>, crate::release::Failure> {
+        use crate::release::Failure;
+        if self.named.gap.is_some() || self.protected.gap.is_some() {
+            return Err(Failure::Incomplete);
+        }
         let needles = Needles::new(
             candidates
-                .iter()
-                .zip(&verdicts)
-                .map(|(candidate, verdict)| verdict.is_ok().then(|| normalized(candidate)))
+                .iter_mut()
+                .map(|c| Some(std::mem::take(&mut c.bytes)))
                 .collect(),
         );
         let mut compared = HashSet::new();
         let mut derived = None;
+        let mut copied = HashSet::new();
         for (path, stamp) in self.named.files.iter().chain(&self.protected.files) {
-            if verdicts.iter().all(Result::is_err) {
-                break;
-            }
             let file = (stamp.device, stamp.inode);
             if !compared.insert(file) {
                 continue;
             }
-            match needles.search(path, *stamp, self.contents.get(&file)) {
-                Ok((digest, repeated)) => {
-                    let takes =
-                        |index: usize, own: &String| *own == digest || repeated.contains(&index);
-                    let taken: Vec<usize> = verdicts
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, verdict)| {
-                            verdict.as_ref().is_ok_and(|own| takes(*index, own))
-                        })
-                        .map(|(index, _)| index)
-                        .collect();
-                    if taken.is_empty()
-                        || derived
-                            .get_or_insert_with(|| registry.registered_digests())
-                            .contains(&digest)
-                    {
-                        continue;
-                    }
-                    for index in taken {
-                        verdicts[index] = Err(format!(
-                            "it copies or repeats text of {}, which veil would not show",
-                            path.display()
-                        ));
-                    }
-                }
-                Err(why) => {
-                    for verdict in &mut verdicts {
-                        if verdict.is_ok() {
-                            *verdict = Err(why.clone());
-                        }
-                    }
+            #[cfg(test)]
+            SOURCE_PASSES.with(|count| count.set(count.get() + 1));
+            let (digest, repeated) = needles
+                .search(path, *stamp, self.contents.get(&file))
+                .map_err(|_| Failure::Incomplete)?;
+            let matches = candidates
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| c.digest == digest || repeated.contains(i))
+                .map(|(i, _)| i);
+            for index in matches {
+                if !derived
+                    .get_or_insert_with(|| registry.registered_digests(session))
+                    .contains(&digest)
+                {
+                    copied.insert(index);
                 }
             }
         }
-        verdicts
+        Ok(copied)
     }
+}
 
-    /// What can be said before any source is opened.
-    fn screen(&self, scanner: &BrokerOutputScanner, bytes: &[u8]) -> Result<String, String> {
-        if bytes.is_empty() {
-            return Err("it is empty".to_owned());
-        }
-        if bytes.len() > MAX_BROKER_OUTPUT_BYTES {
-            return Err("it is larger than the detectors read".to_owned());
-        }
-        if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
-            return Err("it is not text".to_owned());
-        }
-        if !scanner
-            .scan(bytes)
-            .is_ok_and(|findings| findings.is_empty())
-        {
-            return Err("a detector flagged it".to_owned());
-        }
-        if let Some(gap) = &self.named.gap {
-            return Err(format!(
-                "veil cannot compare it with every file named on the command line: {gap}"
-            ));
-        }
-        if let Some(gap) = &self.protected.gap {
-            return Err(format!(
-                "veil cannot compare it with every protected file: {gap}"
-            ));
-        }
-        Ok(boundary_detectors::hash_match(bytes))
-    }
+#[cfg(test)]
+thread_local! {
+    static SOURCE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn six_stream_views_share_one_comparison_of_each_source() {
+    let root = std::env::temp_dir().join(format!(
+        "veil-source-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("protected.txt");
+    fs::write(&path, "private memo").unwrap();
+    let mut sources = Sources::default();
+    let metadata = fs::metadata(&path).unwrap();
+    sources.named.add(path.clone(), &metadata);
+    sources.protected.add(path, &metadata);
+    sources.read_contents();
+    SOURCE_PASSES.with(|count| count.set(0));
+    let result = crate::release::prepare(
+        &crate::broker_output::BrokerOutputScanner::new(),
+        &Registry::at(root.join("derived.jsonl")),
+        None,
+        &sources,
+        &OutTargets::default(),
+        (b"private ", b"memo"),
+        0,
+    );
+    assert!(matches!(result, Err(crate::release::Failure::Copy)));
+    SOURCE_PASSES.with(|count| assert_eq!(count.get(), 1));
 }
 
 /// Calls `visit` for every file at or beneath `start`, following symlinks once
@@ -1076,7 +1060,7 @@ impl Normalizer {
     }
 }
 
-fn normalized(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn normalized(bytes: &[u8]) -> Vec<u8> {
     let mut normalizer = Normalizer::default();
     let mut text = Vec::with_capacity(bytes.len());
     for byte in bytes {

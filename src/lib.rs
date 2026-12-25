@@ -13,6 +13,7 @@ mod mcp;
 pub mod packs;
 mod policy_guard;
 pub mod protected_corpus;
+mod release;
 pub mod render;
 pub mod replay;
 pub mod sandbox;

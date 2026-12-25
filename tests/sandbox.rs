@@ -697,6 +697,99 @@ fn one_frame(client: UnixStream, what: &str) -> String {
 /// so that it lands all around the broker going back to sleep.
 #[cfg(unix)]
 #[test]
+fn clean_output_at_the_combined_limit_reaches_both_clients() {
+    let broker =
+        Broker::start("#!/bin/sh\nhead -c 16777215 /dev/zero | tr '\\000' ' '\nprintf x >&2\n");
+    for socket in [false, true] {
+        let mut command = veil(&broker.root);
+        command
+            .env("HOME", &broker.home)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", broker.root.join("bin").display()),
+            )
+            .env("VEIL_PROTECTED", "protected.txt")
+            .args(["exec", "shape", "protected.txt"]);
+        if socket {
+            drop(broker.connect());
+            command.env("VEIL_BROKER_SOCKET", &broker.socket);
+        } else {
+            command.env_remove("VEIL_BROKER_SOCKET");
+        }
+        let result = command.output().expect("veil exec");
+        assert_eq!(result.status.code(), Some(0), "socket={socket}");
+        assert_eq!(result.stdout.len(), 16 * 1024 * 1024 - 1);
+        assert!(result.stdout.iter().all(|&b| b == b' '));
+        assert_eq!(result.stderr, b"x");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_and_socket_release_check_all_stream_views() {
+    for (body, code) in [
+        ("cat protected.txt", "broker_output_copy"),
+        ("cat protected.txt >&2; exit 2", "broker_output_copy"),
+        (
+            "printf MERIDIAN-; printf 'VAULT-CONFIDENTIAL\\n' >&2",
+            "broker_output_copy",
+        ),
+        (
+            "echo MERIDIAN- >&2; echo VAULT-CONFIDENTIAL",
+            "broker_output_copy",
+        ),
+        ("printf '\\377'", "broker_output_denied"),
+        ("printf '\\000' >&2", "broker_output_denied"),
+        ("printf 'AKIAIOSFODNN7EXAMPLE'", "broker_output_denied"),
+        ("printf ok", "broker_output_unverified"),
+        ("head -c 16777217 /dev/zero", "broker_output_too_large"),
+    ] {
+        for socket in [false, true] {
+            let broker = Broker::start(&format!("#!/bin/sh\n{body}\n"));
+            if code == "broker_output_unverified" {
+                // The sandboxed tool itself cannot rewrite the source. Force
+                // a coverage gap on both paths with a sparse protected file.
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(broker.root.join("protected.txt"))
+                    .unwrap()
+                    .set_len(1024 * 1024 * 1024 + 1)
+                    .unwrap();
+            }
+            let mut command = veil(&broker.root);
+            command
+                .env("HOME", &broker.home)
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", broker.root.join("bin").display()),
+                )
+                .env("VEIL_PROTECTED", "protected.txt")
+                .args(["exec", "shape", "protected.txt"]);
+            if socket {
+                drop(broker.connect());
+                command.env("VEIL_BROKER_SOCKET", &broker.socket);
+            } else {
+                command.env_remove("VEIL_BROKER_SOCKET");
+            }
+            let result = command.output().expect("veil exec");
+            assert_eq!(result.status.code(), Some(126), "{body} socket={socket}");
+            assert!(result.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(result.stderr).unwrap(),
+                format!("veil exec refused: {code}\n")
+            );
+            assert!(
+                !broker
+                    .home
+                    .join(".cmdrvl/state/veil/derived.jsonl")
+                    .exists()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn the_broker_answers_every_caller_that_ends_its_request() {
     let broker = Broker::start(ONE_ROW);
     for call in 0..5_000_u64 {
@@ -2225,7 +2318,7 @@ while [ $tries -lt 1200 ] && [ ! -e go ]; do tries=$((tries + 1)); /bin/sleep 0.
             &a_home,
             &a,
             "\"secret.txt\"",
-            "#!/bin/sh\n/bin/cat \"$1\"\n",
+            "#!/bin/sh\nprintf 'A_ROWS=%s\\n' \"$(/usr/bin/wc -l < \"$1\" | /usr/bin/tr -d ' ')\"\n",
         )
         .args(["sandbox", "--", "/bin/sh", "-c", waiting])
         .spawn()
@@ -2299,7 +2392,7 @@ echo "OWN=$("$veil" exec shape own.txt)"
         );
         for spelling in ["direct", "symlink", "relative"] {
             assert!(
-                control.contains(&format!("{spelling} ANSWERED {SECRET}")),
+                control.contains(&format!("{spelling} ANSWERED A_ROWS=1")),
                 "{context}"
             );
         }
@@ -2308,6 +2401,7 @@ echo "OWN=$("$veil" exec shape own.txt)"
         assert!(stdout.contains("OWN={\"rows\":1}"), "{context}");
         assert!(stdout.contains("DIRECT_READ_REFUSED"), "{context}");
         assert!(!stdout.contains(SECRET), "{context}");
+        assert!(!control.contains(SECRET), "{context}");
         assert!(!stdout.contains("ANSWERED"), "{context}");
         for line in [
             "direct UNREACHABLE",

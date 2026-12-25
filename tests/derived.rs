@@ -209,6 +209,13 @@ impl Fixture {
         output
     }
 
+    fn withheld(&self, args: &[&str], code: &str) {
+        let output = self.exec_in(Some("s1"), args);
+        assert_eq!(output.status.code(), Some(126), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(text(&output.stderr), format!("veil exec refused: {code}\n"));
+    }
+
     /// Runs a tool and saves what it printed, as `veil exec ... > to` would: a
     /// shell empties `to` before the tool starts.
     fn exec_to(&self, args: &[&str], to: &str) {
@@ -462,14 +469,13 @@ fn exec_never_registers_a_raw_copy_of_a_protected_file() {
             "those bytes, one word to a line, in capitals",
         ),
     ] {
-        let output = fixture.exec(&["profile", mode, "data/memo.txt"]);
-        let printed = text(&output.stdout);
-        assert!(!printed.is_empty(), "{mode}: the tool printed nothing");
-        assert!(
-            text(&output.stderr).contains("not registered"),
-            "{mode}: {}",
-            text(&output.stderr)
-        );
+        fixture.withheld(&["profile", mode, "data/memo.txt"], "broker_output_copy");
+        let printed = match mode {
+            "print" => MEMO.to_owned(),
+            "print-excerpt" => MEMO[100..300].to_owned(),
+            _ => MEMO[100..300].replace(' ', "\n").to_ascii_uppercase(),
+        };
+        assert!(!printed.is_empty());
         fixture.write("data/copy.json", &printed);
         fixture.assert_denied("data/copy.json", why);
     }
@@ -477,7 +483,7 @@ fn exec_never_registers_a_raw_copy_of_a_protected_file() {
 
     // too short to hold 24 bytes in a row, but the same bytes as a protected file
     fixture.write("data/pin.txt", "vault 4417\n");
-    fixture.exec(&["profile", "print", "data/pin.txt"]);
+    fixture.withheld(&["profile", "print", "data/pin.txt"], "broker_output_copy");
     fixture.assert_denied("data/pin.txt", "identical to an input");
 
     // the control: output of the same tool that repeats nothing
@@ -486,6 +492,28 @@ fn exec_never_registers_a_raw_copy_of_a_protected_file() {
         "data/ok.json",
     );
     fixture.assert_derived("data/ok.json", "a derived summary");
+}
+
+#[test]
+fn repeated_derived_sources_require_current_authority() {
+    let fixture = Fixture::new();
+    fixture.exec_to(&["shape", "data/ledger.csv"], "data/report.json");
+    let args = ["shape", "data/ledger.csv"];
+    assert_eq!(text(&fixture.exec(&args).stdout), SHAPE_REPORT);
+    for session in [Some("s2"), None] {
+        let output = fixture.exec_in(session, &args);
+        assert_eq!(output.status.code(), Some(126));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            text(&output.stderr),
+            "veil exec refused: broker_output_copy\n"
+        );
+    }
+    fixture.exec(&["--persist", "shape", "data/ledger.csv"]);
+    assert_eq!(
+        text(&fixture.exec_in(Some("s2"), &args).stdout),
+        SHAPE_REPORT
+    );
 }
 
 #[test]
@@ -535,13 +563,16 @@ fn a_file_written_under_out_is_checked_before_it_is_registered() {
 
     // the tool moves its protected input to the output path
     fixture.write("data/moving.txt", MEMO);
-    fixture.exec(&[
-        "profile",
-        "move",
-        "data/moving.txt",
-        "--out",
-        "data/moved.json",
-    ]);
+    fixture.withheld(
+        &[
+            "profile",
+            "move",
+            "data/moving.txt",
+            "--out",
+            "data/moved.json",
+        ],
+        "broker_output_unverified",
+    );
     fixture.assert_denied("data/moved.json", "the input, renamed");
 }
 
@@ -568,16 +599,11 @@ fn a_raw_copy_of_a_protected_file_not_named_on_the_command_line_is_not_registere
     ]);
     fixture.assert_derived("data/pub.json", "nothing protected is repeated");
 
-    // the same through standard output, saved as a redirect would
-    fixture.exec_to(
+    fixture.withheld(
         &["profile", "print-indirect", "list.txt"],
-        "data/saved.json",
+        "broker_output_copy",
     );
-    assert_eq!(
-        fs::read_to_string(fixture.path("data/saved.json")).expect("saved"),
-        MEMO,
-        "the tool printed the protected file"
-    );
+    fixture.write("data/saved.json", MEMO);
     fixture.assert_denied("data/saved.json", "printed through a manifest");
     fixture.assert_denied("data/memo.txt", "the file the manifest names");
 }
@@ -596,24 +622,22 @@ every original deed, countersigned by both trustees, at the registry office on t
     fixture.write("terms.vault.txt", vault);
     fixture.write("work/list.txt", "../terms.vault.txt");
     let run_from_work = |args: &[&str]| {
-        let output = fixture
+        fixture
             .veil()
             .current_dir(fixture.path("work"))
             .env("CLAUDE_CODE_SESSION_ID", "s1")
             .arg("exec")
             .args(args)
             .output()
-            .expect("veil exec");
-        assert!(output.status.success(), "{}", text(&output.stderr));
-        output
+            .expect("veil exec")
     };
 
     let output = run_from_work(&["profile", "print-indirect", "list.txt"]);
-    assert_eq!(text(&output.stdout), vault, "the tool printed the file");
-    assert!(
-        text(&output.stderr).contains("not registered"),
-        "{}",
-        text(&output.stderr)
+    assert_eq!(output.status.code(), Some(126));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        text(&output.stderr),
+        "veil exec refused: broker_output_copy\n"
     );
     fixture.write("data/saved.json", vault);
     fixture.assert_denied("data/saved.json", "a name-protected file above the call");
@@ -622,6 +646,8 @@ every original deed, countersigned by both trustees, at the registry office on t
     fixture.write("work/public.txt", PUBLIC_NOTE);
     fixture.write("work/public-list.txt", "public.txt");
     let output = run_from_work(&["profile", "print-indirect", "public-list.txt"]);
+    assert!(output.status.success());
+    assert_eq!(text(&output.stdout), PUBLIC_NOTE);
     fixture.write("data/public-copy.json", &text(&output.stdout));
     fixture.assert_derived("data/public-copy.json", "it repeats nothing protected");
 }
@@ -719,13 +745,14 @@ fn a_source_rewritten_with_its_stamp_put_back_registers_nothing() {
         let before = stamp(&fixture.path(source));
         let copy = "data/copy.json";
 
-        let output = if printed {
-            fixture.exec(&["profile", mode, input])
-        } else {
-            fixture.exec(&["profile", mode, input, "--out", copy])
-        };
         if printed {
-            fixture.write(copy, &text(&output.stdout));
+            fixture.withheld(&["profile", mode, input], "broker_output_unverified");
+            fixture.write(copy, held);
+        } else {
+            fixture.withheld(
+                &["profile", mode, input, "--out", copy],
+                "broker_output_unverified",
+            );
         }
 
         assert_eq!(
@@ -745,12 +772,7 @@ fn a_source_rewritten_with_its_stamp_put_back_registers_nothing() {
         if verdict.action != "deny" {
             failures.push(format!("{why}: the copy may be read: {verdict:?}"));
         }
-        let said = text(&output.stderr);
-        if !(said.contains("not registered") && said.contains("changed while the tool ran")) {
-            failures.push(format!(
-                "{why}: veil did not say the source changed: {said}"
-            ));
-        }
+        assert!(!fixture.registry().exists(), "{why}: no registry record");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -785,13 +807,16 @@ fn a_file_that_existed_before_the_run_is_never_registered() {
 
     // even a clean overwrite is not taken: veil cannot tell it from no write
     fixture.write("data/old.json", "{}\n");
-    fixture.exec(&[
-        "profile",
-        "rewrite",
-        "data/ledger.csv",
-        "--out",
-        "data/old.json",
-    ]);
+    fixture.withheld(
+        &[
+            "profile",
+            "rewrite",
+            "data/ledger.csv",
+            "--out",
+            "data/old.json",
+        ],
+        "broker_output_unverified",
+    );
     fixture.assert_denied("data/old.json", "overwrote an existing file");
 
     // a new path does not help while those bytes sit in a protected file that
@@ -1213,7 +1238,12 @@ fn a_sandbox_does_not_launch_over_an_aliased_registry_and_denies_the_key() {
     }
 
     // a registered output, and the hook's question about it
-    fixture.exec_to(&["shape", "data/ledger.csv"], "data/report.json");
+    // The sandbox gets its own session. Only a persisted report may be
+    // repeated by its broker across that boundary.
+    fixture.exec_to(
+        &["--persist", "shape", "data/ledger.csv"],
+        "data/report.json",
+    );
     fixture.assert_derived("data/report.json", "outside the sandbox");
     let question = json!({
         "session_id": "s1",
