@@ -111,16 +111,27 @@ fn native_worker_is_confined_and_reaped() {
     assert!(run("for ((i=0;i<40;i++)); do (while :; do :; done) & done; wait").is_err());
     assert!(events("pids.events", "max ") > before);
     let before = events("memory.events", "oom_kill ");
-    assert!(run("x=abc; for ((i=0;i<30;i++)); do x=$x$x; done").is_err());
+    assert!(run("printf -v large '%*s' 268435456 x").is_err());
     assert!(events("memory.events", "oom_kill ") > before);
     assert_eq!(run("echo recovered").unwrap().stdout, b"recovered\n");
-    drop(backend);
     let populated = || {
         fs::read_to_string(group.join("cgroup.events"))
             .unwrap()
             .lines()
             .any(|l| l == "populated 1")
     };
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| run("echo partial; while :; do :; done"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !populated() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(group.join("cgroup.kill"), "1").unwrap();
+        assert_eq!(job.join().unwrap().unwrap_err(), Error::Failed);
+        assert!(!populated());
+    });
+    drop(backend);
     let mut service = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--ignored",

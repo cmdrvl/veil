@@ -316,10 +316,7 @@ fn capture(child: &mut Child, group: &Path, cancelled: &AtomicBool) -> Result<Ou
             if !status.success() {
                 return Err(Error::Failed);
             }
-            if done == [true, true] {
-                if !empty(group)? {
-                    return Err(Error::Failed);
-                }
+            if done == [true, true] && empty(group)? {
                 return Ok(output);
             }
         }
