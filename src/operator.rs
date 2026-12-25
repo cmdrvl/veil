@@ -266,6 +266,9 @@ pub fn run_doctor(args: &DoctorArgs) -> Result<(String, u8), Box<dyn std::error:
             Ok((render_doctor_capabilities(capabilities_args)?, 0))
         }
         Some(DoctorAction::RobotDocs) => Ok((render_doctor_robot_docs(), 0)),
+        Some(DoctorAction::LocalRunner(runner)) => {
+            local_runner_health(runner.socket.as_deref(), args.json || runner.json)
+        }
         Some(DoctorAction::Health(health_args)) => {
             render_doctor_health_for_repo(&repo_root, args.json || health_args.json)
         }
@@ -274,6 +277,55 @@ pub fn run_doctor(args: &DoctorArgs) -> Result<(String, u8), Box<dyn std::error:
             render_doctor_health_for_repo(&repo_root, args.json)
         }
     }
+}
+
+pub fn local_runner_health(
+    socket: Option<&Path>,
+    json: bool,
+) -> Result<(String, u8), Box<dyn std::error::Error>> {
+    let compiled = cfg!(all(
+        feature = "local-runner",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ));
+    let status = if !compiled || socket.is_none() {
+        "run_unavailable"
+    } else {
+        #[cfg(all(feature = "local-runner", target_os = "linux", target_arch = "x86_64"))]
+        {
+            match veil::runner::status(socket.ok_or("missing socket")?) {
+                Ok(()) => "ready",
+                Err(error) => error.code(),
+            }
+        }
+        #[cfg(not(all(feature = "local-runner", target_os = "linux", target_arch = "x86_64")))]
+        {
+            "run_unavailable"
+        }
+    };
+    let ready = status == "ready";
+    let detail = if !compiled {
+        "Requires a Linux x86-64 build with the local-runner feature"
+    } else if socket.is_none() {
+        "Supply the host operator socket with --socket"
+    } else if ready {
+        "Authenticated host passed startup and current policy checks"
+    } else {
+        "Check the operator identity, host configuration and service"
+    };
+    let output = if json {
+        serde_json::to_string_pretty(&json!({
+            "schema_version": DOCTOR_SCHEMA_VERSION, "mode":"health",
+            "tool":"veil", "tool_version":env!("CARGO_PKG_VERSION"),
+            "scope":"local-runner", "healthy":ready, "ok":ready,
+            "findings": if ready { Vec::new() } else { vec![json!({"code":status,"severity":"error","message":detail})] },
+            "local_runner":{"enabled":compiled,"status":status,"detail":detail},
+            "read_only_contract":READ_ONLY_DOCTOR_CONTRACT,
+        }))?
+    } else {
+        format!("local runner {status}\n{detail}")
+    };
+    Ok((output, u8::from(!ready)))
 }
 
 pub fn run_operator(args: &JsonOutputArgs) -> Result<String, Box<dyn std::error::Error>> {
@@ -1670,6 +1722,7 @@ fn render_doctor_robot_docs() -> String {
         "- veil doctor",
         "- veil doctor --json",
         "- veil doctor capabilities --json",
+        "- veil doctor local-runner --socket <operator-socket> --json",
         "- veil doctor triage --json",
         "- veil doctor robot-docs",
         "- Deprecated aliases (same documents): veil doctor health [--json], veil doctor --robot-triage, veil --robot-triage",
@@ -2241,6 +2294,7 @@ fn doctor_command_lines() -> Vec<&'static str> {
         "veil doctor health",
         "veil doctor health --json",
         "veil doctor capabilities --json",
+        "veil doctor local-runner --socket <operator-socket> --json",
         "veil doctor robot-docs",
         "veil doctor --robot-triage",
     ]

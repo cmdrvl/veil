@@ -76,6 +76,7 @@ pub const MAX_RESULT: usize = 64 * 1024;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    Ready,
     Staged { script: String },
     Granted { grant: String },
     Revoked,
@@ -87,6 +88,7 @@ impl Response {
     pub fn validate(&self, request: &Request) -> Result<(), Error> {
         match (request, self) {
             (_, Self::Refused { code }) => Err(Error::parse(code)?),
+            (Request::Status, Self::Ready) => Ok(()),
             (
                 Request::StageV1 { .. } | Request::Load { .. } | Request::Refresh { .. },
                 Self::Staged { script },
@@ -112,6 +114,14 @@ impl Response {
 
 pub fn request(path: &Path, message: &Request) -> Result<Response, Error> {
     message.check_role(Role::Recipient)?;
+    exchange(path, message)
+}
+
+pub fn status(path: &Path) -> Result<(), Error> {
+    exchange(path, &Request::Status).map(|_| ())
+}
+
+fn exchange(path: &Path, message: &Request) -> Result<Response, Error> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err(Error::Unavailable);
     }

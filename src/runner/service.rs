@@ -145,6 +145,7 @@ impl Host {
         if self.stopped.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
+        self.lease.healthy()?;
         let mut state = self.session.lock().map_err(|_| Error::Denied)?;
         if !read_policy(&self.policy).is_ok_and(|bytes| blake3::hash(&bytes) == self.policy_digest)
         {
@@ -152,6 +153,27 @@ impl Host {
             return Err(Error::Denied);
         }
         Ok(state)
+    }
+
+    fn status(&self) -> Result<Response, Error> {
+        self.state()?.authorize(&self.authority)?;
+        if super::linux::image_digest(&self.config.image)? != self.authority.runtime
+            || blake3::hash(&fs::read("/usr/bin/bwrap").map_err(|_| Error::Unavailable)?).as_bytes()
+                != &digest(&self.config.bwrap)?
+        {
+            return Err(Error::Unavailable);
+        }
+        drop(self.audit_file()?);
+        Ok(Response::Ready)
+    }
+
+    fn audit_file(&self) -> Result<MutexGuard<'_, File>, Error> {
+        let file = self.audit.lock().map_err(|_| Error::AuditFailed)?;
+        let meta = file.metadata().map_err(|_| Error::AuditFailed)?;
+        if meta.nlink() != 1 || meta.uid() != 0 || meta.mode() & 0o077 != 0 {
+            return Err(Error::AuditFailed);
+        }
+        Ok(file)
     }
 
     fn audit(&self, outcome: &str, start: Instant) -> Result<(), Error> {
@@ -163,11 +185,7 @@ impl Host {
             "outcome": outcome,
             "duration_10ms": start.elapsed().as_millis() / 10
         });
-        let mut file = self.audit.lock().map_err(|_| Error::AuditFailed)?;
-        let meta = file.metadata().map_err(|_| Error::AuditFailed)?;
-        if meta.nlink() != 1 || meta.uid() != 0 || meta.mode() & 0o077 != 0 {
-            return Err(Error::AuditFailed);
-        }
+        let mut file = self.audit_file()?;
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
             match file.try_lock() {
@@ -223,7 +241,7 @@ impl Host {
                 state.revoke_grant(auth, &grant)?;
                 Ok(Response::Revoked)
             }
-            Request::RunV1 { .. } => Err(Error::Denied),
+            Request::RunV1 { .. } | Request::Status => Err(Error::Denied),
         }
     }
 
@@ -295,6 +313,12 @@ impl Host {
             self.channels.authenticate(&socket, role)?;
             let message: Request = read_frame(&mut socket)?;
             message.check_role(role)?;
+            if matches!(message, Request::Status) {
+                let response = self.status().unwrap_or_else(|error| Response::Refused {
+                    code: error.code().into(),
+                });
+                return write_frame(&mut socket, &response);
+            }
             if let Request::RunV1 { script, input } = message {
                 return self.run(
                     &mut socket,
@@ -437,6 +461,21 @@ fn open_host(
 }
 
 fn start(host: Host) -> Result<(Host, Intake), Error> {
+    let start = Instant::now();
+    let check = host
+        .backend
+        .run(&host.lease, b"printf ready", b"", &host.stopped)
+        .map_err(|error| {
+            if error == Error::Uncontained {
+                error
+            } else {
+                Error::Unavailable
+            }
+        })?;
+    if check.stdout != b"ready" || !check.stderr.is_empty() {
+        return Err(Error::Unavailable);
+    }
+    host.audit("startup", start)?;
     let operator = listener(&host.config.directory.join("operator.sock"))?;
     let recipient = listener(&host.config.directory.join("recipient.sock"))?;
     Ok((host, Intake::start(operator, recipient)?))

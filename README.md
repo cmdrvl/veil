@@ -4,7 +4,7 @@
 
 > *The agent asked to read the file. Veil decided what happens next.*
 
-*The picture is conceptual. veil refuses a read and records the refusal in a local audit log. It has no grant step and no tamper-evident ledger, and it does not stop every way of reading a file: see [What veil stops and what it does not](#what-veil-stops-and-what-it-does-not).*
+*The picture is conceptual. The hook records refusals in a local audit log. The optional Linux runner has a separate operator grant for a row count. See [What veil stops and what it does not](#what-veil-stops-and-what-it-does-not).*
 
 **Data exfiltration guard for AI coding agents.**
 
@@ -287,6 +287,124 @@ Or build from source:
 ```bash
 cargo install --path .
 ```
+
+## Local execution on Linux
+
+The optional runner lets a plain shell stage a public Bash script and replay
+its exact bytes. A recipient can run a 300-command script twice without asking
+Veil to reopen the original file. Bash still interprets the pinned copy each
+time. A path edit takes effect only after an operator refresh, which replaces
+the old handle. Revoke that handle immediately if the old script should stop
+working. Closing the service discards all handles and grants.
+
+The default build and Homebrew package ship the hook and broker. To try the
+runner, build both binaries on Linux x86-64 and install them in a trusted
+root-owned location. macOS reports `run_unavailable` for this adapter.
+
+```bash
+cargo build --locked --release --features local-runner --bin veil --bin veil-runner
+```
+
+### Host setup
+
+Use a dedicated host with three distinct identities. The root supervisor owns
+the cgroups and starts the session services. The operator selects approved
+snapshots. The recipient can stage literal public text and run a handle. Keep
+the configuration, inventory and executables under trusted ownership. Use a
+fresh root-owned session directory with mode 0755 and a private inventory
+directory with mode 0700. The service creates its sockets and a private,
+synchronously written audit log there. Use a new directory on restart.
+
+Provision a private cgroup v2 subtree directly under `/sys/fs/cgroup` with a
+name beginning with `veil-`. Enable the memory and pids controllers in that
+subtree and reserve it for this supervisor. Provision Bubblewrap at
+`/usr/bin/bwrap` and a minimal immutable image with `/bin/bash`, its loader
+and required libraries, an empty `/work` directory and an empty `/job/main.sh`
+mount point. Keep the image free of private data. On a clean test machine the
+[Linux workflow](.github/workflows/ci.yml) shows the exact provisioning used
+for the native tests. Run [the shell harness](tests/e2e_local_execution.sh)
+on an isolated test host with the same setup before use.
+
+Store the following JSON as a root-owned policy file. Replace each digest
+placeholder with a 64-character BLAKE3 hex digest. Use `veil-runner image-id`
+as root for the image and `b3sum` for Bubblewrap and each inventory file.
+Use the actual operator and recipient UIDs. A script and a private fact have
+separate inventories. Script entries must be public to that recipient.
+
+```json
+{
+  "project": "reports",
+  "generation": 1,
+  "operator": 1001,
+  "recipient": 1002,
+  "image": "/var/lib/veil-image",
+  "runtime": "<image digest>",
+  "bwrap": "<Bubblewrap digest>",
+  "cgroup": "/sys/fs/cgroup/veil-reports",
+  "directory": "/var/lib/veil-session",
+  "inventory": "/var/lib/veil-inventory",
+  "scripts": {"report": {"path": "report.sh", "digest": "<script digest>"}},
+  "facts": {"records": {"path": "rows.txt", "digest": "<snapshot digest>"}}
+}
+```
+
+Start `veil-runner serve /var/lib/veil-policy.json` as root. Pass up to sixteen
+policy files to one supervisor to share four job slots. They must use the
+same image, launcher and cgroup root. Each needs its own session directory.
+The service reconciles the job groups, checks the image and starts a real
+Bash probe before opening either socket. From the operator account run
+
+```bash
+veil doctor local-runner --socket /var/lib/veil-session/operator.sock --json
+```
+
+The check verifies peer identity, startup, policy, image and audit health.
+An absent socket, unsupported build or refused check exits 1. A changed
+policy invalidates the session. Stop the supervisor to roll back, verify
+that each job's `cgroup.events` reports `populated 0` and restart with fresh
+directories and new handles. A failed teardown quarantines the supervisor.
+
+### Plain-shell receiver
+
+Run these commands as the recipient. Set the endpoint to the host-created
+recipient socket. The client reads one JSON request on stdin. Copy the
+returned script handle into the second request, then repeat that request
+to replay the script. A successful run writes stdout and stderr separately.
+A refused run writes a fixed code to stderr and exits 1.
+
+```bash
+export VEIL_RUNNER_SOCKET=/var/lib/veil-session/recipient.sock
+printf '%s\n' '{"op":"stage_v1","literal":"printf \"ready\\n\""}' | veil-runner request
+printf '%s\n' '{"op":"run_v1","script":"<script handle>","input":null}' | veil-runner request
+```
+
+The operator socket uses one big-endian four-byte length followed by a JSON
+object, then a write shutdown. The response uses the same framing. The
+[protocol test](tests/runner_protocol.rs) includes a working operator client.
+The operator sends `{"op":"load","snapshot":"report"}` for a public snapshot
+or `{"op":"grant","snapshot":"records","expires_unix":1893456000}` to approve
+a count until the specified Unix time. Supply the returned grant handle as
+`input` on the recipient's run. The worker receives only the decimal count
+and a newline. The reducer counts nonempty UTF-8 LF-delimited records with
+an optional final LF and no header. Empty input counts as zero. Blank records,
+CR and snapshots larger than 64 MiB are refused. The entire count is
+disclosed to the recipient. Choose an expiry appropriate for that disclosure.
+Use `refresh` with `snapshot` and `script`, `revoke` with `script`, or
+`revoke_grant` with `grant` on the operator channel.
+
+Each worker runs in fresh namespaces with a reviewed syscall policy, a
+read-only image, an 8 MiB scratch directory, 32 processes, 128 MiB memory
+and a five-second deadline. There is no worker network or host filesystem
+mount. Veil privately buffers up to 64 KiB across both streams, checks the
+streams and their joins, audits and rechecks authority before delivery.
+Scratch files never become derived registry entries. This protection applies
+to the named plain-shell receiver. Ordinary Bash, Claude Code and Codex have
+separate execution and delivery paths.
+
+The host decides which operations and disclosures are authorized, optionally
+using Portal. Veil controls local receipt. Airlock handles the actual model
+request and transmission evidence. Neither an approved script nor a successful
+local receipt establishes what the model received.
 
 ## Release Automation
 

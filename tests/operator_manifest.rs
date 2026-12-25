@@ -69,6 +69,54 @@ fn capabilities_json_is_the_same_document_as_describe() {
 }
 
 #[test]
+fn local_runner_doctor_requires_an_explicit_authenticated_endpoint() {
+    let home = scratch("local-runner");
+    let manifest: Value = serde_json::from_str(OPERATOR_JSON).unwrap();
+    let doctor = manifest["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "doctor")
+        .unwrap();
+    assert!(
+        doctor["subcommands"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("local-runner"))
+    );
+    for args in [
+        vec!["doctor", "local-runner", "--json"],
+        vec![
+            "doctor",
+            "local-runner",
+            "--socket",
+            "/unavailable/veil.sock",
+            "--json",
+        ],
+    ] {
+        let result = veil(&home)
+            .args(args)
+            .env("VEIL_ENFORCEMENT", "sandbox")
+            .env("VEIL_RUNNER_SOCKET", "trusted")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["schema_version"], "cmdrvl.doctor.v1");
+        assert_eq!(report["healthy"], false);
+        assert_eq!(report["local_runner"]["status"], "run_unavailable");
+        assert_eq!(
+            report["local_runner"]["enabled"],
+            cfg!(all(
+                feature = "local-runner",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))
+        );
+    }
+}
+
+#[test]
 fn operator_json_version_equals_cargo_package_version() {
     assert_eq!(
         cargo_package_version(CARGO_TOML).as_deref(),

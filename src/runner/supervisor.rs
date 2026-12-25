@@ -44,6 +44,15 @@ impl Supervisor {
 }
 
 impl Lease {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn healthy(&self) -> Result<(), Error> {
+        let state = self.state.lock().map_err(|_| Error::Uncontained)?;
+        if state.quarantined {
+            return Err(Error::Uncontained);
+        }
+        Ok(())
+    }
+
     pub fn job(&self) -> Result<Job, Error> {
         let mut state = self.state.lock().map_err(|_| Error::Uncontained)?;
         if state.quarantined {

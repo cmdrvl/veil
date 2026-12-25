@@ -115,6 +115,16 @@ pub enum DoctorAction {
     Triage(DoctorTriageArgs),
     #[command(about = "Print doctor-specific robot guidance")]
     RobotDocs,
+    #[command(about = "Check the opt-in Linux runner using its authenticated operator socket")]
+    LocalRunner(LocalRunnerArgs),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
+pub struct LocalRunnerArgs {
+    #[arg(long, help = "Path to the host-created operator socket")]
+    pub socket: Option<PathBuf>,
+    #[arg(long, help = "Emit local runner health as JSON")]
+    pub json: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Args)]

@@ -31,12 +31,24 @@ fn client() -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn image_id(image: &Path) -> Result<(), Error> {
+    if !rustix::process::geteuid().is_root() {
+        return Err(Error::Denied);
+    }
+    let digest = veil::runner::linux::image_digest(image)?;
+    println!("{}", blake3::Hash::from_bytes(digest).to_hex());
+    Ok(())
+}
+
 fn main() {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let result = match args.as_slice() {
         [command] if command == "request" => client(),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         [command, configs @ ..] if command == "serve" => veil::runner::service::serve(configs),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        [command, image] if command == "image-id" => image_id(Path::new(image)),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         [command] if command == "intake" => veil::runner::supervisor::intake(),
         _ => Err(Error::Unavailable),

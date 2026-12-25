@@ -69,7 +69,7 @@ mod native {
         }
     }
 
-    fn start(dir: &Path, other: &Path) -> Service {
+    fn start_service(dir: &Path, other: &Path) -> Service {
         let service = Service(
             Command::new(env!("CARGO_BIN_EXE_veil-runner"))
                 .arg("serve")
@@ -91,9 +91,27 @@ mod native {
         }
     }
 
+    fn doctor(dir: &Path, expected: &str) {
+        let audit = dir.join("audit.jsonl");
+        let before = fs::metadata(&audit).unwrap().len();
+        let output = Command::new(std::env::var("VEIL_TEST_DOCTOR").unwrap())
+            .args(["doctor", "local-runner", "--json", "--socket"])
+            .arg(dir.join("operator.sock"))
+            .uid(1)
+            .gid(1)
+            .env_clear()
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["local_runner"]["status"], expected);
+        assert_eq!(output.status.success(), expected == "ready");
+        assert_eq!(fs::metadata(audit).unwrap().len(), before);
+    }
+
     fn client(dir: &Path, request: Value) -> Child {
         let mut child = Command::new("/bin/bash")
-            .args(["-c", "exec \"$1\" request", "shell"])
+            .arg(std::env::var("VEIL_TEST_SHELL").unwrap())
+            .arg("--request")
             .arg(std::env::var("VEIL_TEST_CLIENT").unwrap())
             .env_clear()
             .env("VEIL_RUNNER_SOCKET", dir.join("recipient.sock"))
@@ -186,6 +204,76 @@ sys.stdout.buffer.write(response[4:])
             .count()
     }
 
+    fn partial_response(dir: &Path) {
+        let endpoint = dir.join("partial.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o666)).unwrap();
+        let mut receiver = Command::new("/bin/bash")
+            .arg(std::env::var("VEIL_TEST_SHELL").unwrap())
+            .arg("--request")
+            .arg(std::env::var("VEIL_TEST_CLIENT").unwrap())
+            .env_clear()
+            .env("VEIL_RUNNER_SOCKET", &endpoint)
+            .uid(65534)
+            .gid(65534)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        receiver
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(run(&"0".repeat(64), None).to_string().as_bytes())
+            .unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let _: Request = read_frame(&mut server).unwrap();
+        server.write_all(&100u32.to_be_bytes()).unwrap();
+        server
+            .write_all(br#"{"op":"result","stdout":"PRIVATE-ROWS-CANARY"#)
+            .unwrap();
+        drop(server);
+        denied(receiver.wait_with_output().unwrap(), "run_invalid");
+    }
+
+    fn later_read(dir: &Path) {
+        let path = dir.join("inventory/rows");
+        let message = json!({
+            "session_id":"plain-shell", "cwd":dir, "hook_event_name":"PreToolUse",
+            "tool_name":"Read", "tool_input":{"file_path":path}
+        });
+        let mut hook = Command::new(std::env::var("VEIL_TEST_DOCTOR").unwrap())
+            .env_clear()
+            .current_dir(dir)
+            .env("VEIL_PROTECTED", dir.join("inventory"))
+            .env("VEIL_AUDIT_LOG", "false")
+            .env("VEIL_POLICY", "deny")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        hook.stdin
+            .take()
+            .unwrap()
+            .write_all(message.to_string().as_bytes())
+            .unwrap();
+        let output = hook.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("PRIVATE-ROWS-CANARY"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("PRIVATE-ROWS-CANARY"));
+    }
+
+    fn outcome(case: &str, start: Instant) {
+        println!(
+            "{case} local-runner-v1 passed duration_10ms={}",
+            start.elapsed().as_millis() / 10
+        );
+    }
+
     fn fixture() -> (PathBuf, PathBuf) {
         let dir = PathBuf::from(format!("/var/lib/veil-protocol-{}", std::process::id()));
         let group = PathBuf::from(std::env::var("VEIL_TEST_CGROUP").unwrap());
@@ -213,7 +301,11 @@ sys.stdout.buffer.write(response[4:])
     #[test]
     #[ignore = "requires isolated, provisioned Linux cgroups and distinct host identities"]
     fn authenticated_shell_and_service() {
+        let start = Instant::now();
         let (dir, group) = fixture();
+        denied(request(&dir, run(&"0".repeat(64), None)), "run_unavailable");
+        partial_response(&dir);
+        outcome("R4a-transport", start);
         let other = dir.join("second");
         fs::create_dir(&other).unwrap();
         let mut policy: Value =
@@ -221,7 +313,9 @@ sys.stdout.buffer.write(response[4:])
         policy["directory"] = json!(other);
         policy["project"] = json!("second");
         fs::write(other.join("policy.json"), policy.to_string()).unwrap();
-        let mut service = start(&dir, &other);
+        let mut service = start_service(&dir, &other);
+        doctor(&dir, "ready");
+        denied(request(&dir, json!({"op":"status"})), "run_denied");
         let literal = stage(&dir, &format!("{}printf 'public\\n'", ":\n".repeat(300)));
         for _ in 0..2 {
             let output = request(&dir, run(&literal, None));
@@ -238,6 +332,7 @@ sys.stdout.buffer.write(response[4:])
             ),
             "run_invalid",
         );
+        outcome("R4a-public-replay", start);
         let loaded = control(&dir, json!({"op":"load","snapshot":"report"}));
         let report = loaded["script"].as_str().unwrap();
         let now = || {
@@ -254,6 +349,7 @@ sys.stdout.buffer.write(response[4:])
         assert_eq!(result.stdout, b"Rows: 42\n");
         assert_eq!(result.stderr, b"warning\n");
         assert!(result.status.success());
+        outcome("R2-count", start);
         let fresh = control(
             &dir,
             json!({"op":"refresh","snapshot":"report","script":report}),
@@ -280,6 +376,7 @@ sys.stdout.buffer.write(response[4:])
             let handle = stage(&dir, script);
             denied(request(&dir, run(&handle, None)), code);
         }
+        outcome("R4a-screening", start);
         let audit = dir.join("audit.jsonl");
         let lock = fs::File::open(&audit).unwrap();
         let delayed = stage(
@@ -300,7 +397,9 @@ sys.stdout.buffer.write(response[4:])
         denied(pending.wait_with_output().unwrap(), "run_denied");
         fs::set_permissions(&audit, fs::Permissions::from_mode(0o644)).unwrap();
         denied(request(&dir, run(&literal, None)), "run_audit_failed");
+        doctor(&dir, "run_audit_failed");
         fs::set_permissions(&audit, fs::Permissions::from_mode(0o600)).unwrap();
+        outcome("R4b-revocation", start);
         let busy = stage(&dir, "while :; do :; done");
         let mut jobs = (0..4)
             .map(|_| client(&dir, run(&busy, None)))
@@ -322,6 +421,7 @@ sys.stdout.buffer.write(response[4:])
         second_lock.unlock().unwrap();
         denied(in_flight.wait_with_output().unwrap(), "run_denied");
         denied(request(&other, run(&second, None)), "run_denied");
+        doctor(&other, "run_denied");
         let pending = client(&dir, run(&busy, None));
         wait_for(|| active(&group) == 1);
         let children =
@@ -343,6 +443,8 @@ sys.stdout.buffer.write(response[4:])
         wait_for(|| active(&group) == 0);
         service.0.kill().unwrap();
         assert!(!service.0.wait().unwrap().success());
+        outcome("R4c-service-loss", start);
+        later_read(&dir);
         let log = fs::read_to_string(audit).unwrap();
         assert!(
             !log.contains("PRIVATE-ROWS-CANARY")
@@ -354,5 +456,6 @@ sys.stdout.buffer.write(response[4:])
             assert_eq!(obj.as_object().unwrap().len(), 4);
             assert_eq!(obj["contract"], "local-runner-v1");
         }
+        outcome("R4c-canary-and-read", start);
     }
 }

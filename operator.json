@@ -31,6 +31,7 @@
       "veil audit [--json] [--class <class> | --validate]",
       "veil doctor [--json]",
       "veil doctor capabilities --json",
+      "veil doctor local-runner --socket <operator-socket> --json",
       "veil doctor triage --json",
       "veil doctor robot-docs",
       "veil install",
@@ -170,7 +171,8 @@
     {
       "name": "doctor",
       "description": "Inspect config, audit path and guard-hook health without writing; every JSON form is a cmdrvl.doctor.v1 report. `doctor --json` is mode health; `doctor capabilities --json` is mode capabilities (its `contract` is this document); `doctor triage --json` is mode triage (with next_actions). Exits 0 healthy, 1 unhealthy. Says `enforcement: hook-only (advisory; parser-based)` (human form) and carries an `enforcement` object (health JSON): veil is a hook that reads the text of a tool call, which by itself enforces nothing. Where `veil sandbox` confines the process doctor runs in, both say `sandbox` instead. Deprecated aliases kept for compatibility: `doctor health [--json]`, `doctor --robot-triage` and top-level `--robot-triage` (same document as `doctor triage --json`).",
-      "subcommands": ["health", "capabilities", "triage", "robot-docs"],
+      "subcommands": ["health", "capabilities", "triage", "robot-docs", "local-runner"],
+      "notes": "doctor local-runner --socket <operator-socket> [--json] checks an authenticated local-runner service. It requires a Linux x86-64 build with local-runner and the host operator UID. Ready exits 0. Disabled, unavailable and refused checks exit 1. No socket is selected implicitly.",
       "options": [
         { "name": "json", "flag": "--json", "type": "flag", "description": "Emit doctor health as JSON" },
         { "name": "robot_triage", "flag": "--robot-triage", "type": "flag", "description": "Deprecated alias of `doctor triage --json`" }

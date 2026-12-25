@@ -102,6 +102,7 @@ fn peer(_: &UnixStream) -> Result<Option<u32>, Error> {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields, rename_all = "snake_case")]
 pub enum Request {
+    Status,
     StageV1 {
         literal: String,
     },

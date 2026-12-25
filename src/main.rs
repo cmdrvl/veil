@@ -104,7 +104,13 @@ fn dispatch_operator(command: cli::OperatorCommand) -> Result<u8, Box<dyn std::e
             Ok(0)
         }
         cli::OperatorCommand::Doctor(args) => {
-            let (rendered, exit_code) = operator::run_doctor(&args)?;
+            let (rendered, exit_code) = match &args.action {
+                Some(cli::DoctorAction::LocalRunner(runner)) => operator::local_runner_health(
+                    runner.socket.as_deref(),
+                    args.json || runner.json,
+                )?,
+                _ => operator::run_doctor(&args)?,
+            };
             println!("{rendered}");
             Ok(exit_code)
         }
