@@ -1,5 +1,10 @@
 # veil — Implementation Plan
 
+See [Local script execution and result disclosure](local-execution.md) for
+bd-1c7 and epic bd-30b.1. It separates the hook repair, trusted broker output
+checks and a proposed opt-in native worker. The original v0 sections below
+describe earlier scope.
+
 ## Overview
 
 veil is a data exfiltration guard for AI coding agents. It prevents agents from
@@ -229,7 +234,7 @@ veil borrows heavily from dcg's architecture:
 - **dcg is fail-open:** Unknown commands are allowed (most commands are safe)
 - **veil is fail-open by default** but supports **fail-closed per directory:** The global default must be fail-open (an agent that can't read any files is useless). But for explicitly protected directories, the stance inverts — unknown files inside a protected directory are treated as sensitive and resolved through policy. This is configured via `[sensitivity] protected` patterns, not a global toggle.
 - **Canonical contract:** Unknown files outside protected directories are allowed. Unknown files inside protected directories are resolved through `[policy] default`. Classified-sensitive files anywhere are resolved through pack-specific rules or `[policy] default`.
-- **On timeout/error:** Always fail-open. A guard that blocks the agent due to its own bugs is worse than no guard. Audit-log the timeout so operators can investigate.
+- **Hook worker failure.** The current supervisor blocks on worker failure or deadline expiry. It cannot enforce a decision if the harness abandons or kills the supervisor first.
 
 ### Different problem than airlock
 
@@ -310,7 +315,7 @@ veil uninstall          # Remove hooks from settings.json
 
 **Write/Edit tools are not guarded.** veil prevents data from entering the agent's context. It does not prevent the agent from writing data that's already in context to files. An agent could theoretically capture spine tool output to a file, commit it, and push — but this is a different threat (exfiltration via output) than the one veil addresses (exfiltration via input). Guarding writes is a future consideration, not a v0 requirement.
 
-**PostToolUse output filtering is not guarded.** When spine tools run as subprocesses, their stdout is captured back into the agent's context. veil trusts spine tool output by design (redacted by default). Filtering subprocess output would require a PostToolUse hook, which is architecturally different from PreToolUse interception.
+**PostToolUse filtering is outside v0.** A pre-hook cannot retract a subprocess response. Where Veil owns execution it can check captured streams before returning them. See the [release checks](local-execution.md) for the existing broker and proposed native worker.
 
 **Model-boundary proof is not guarded.** If a workflow later sends derived
 telemetry or summaries to a model, `veil` does not prove that boundary.
@@ -369,7 +374,7 @@ Following dcg's performance model:
 | Policy resolution | < 100µs |
 | **Total** | **< 1ms** |
 
-If budget exceeded → allow with audit log (fail-open).
+These are performance targets. Missing one does not authorize access. The hook supervisor enforces a separate deadline.
 
 ---
 
