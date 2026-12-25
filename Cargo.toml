@@ -39,34 +39,13 @@ signal-hook = { version = "0.4.4", default-features = false }
 toml = "0.8.23"
 
 [profile.release]
-opt-level = "z"
+# Optimize the final linked crate as well as the matchers. With LTO the
+# size profile can slow down the scanner's hot paths across crate boundaries.
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# Keep the veil binary size-optimized while the scanner and its matchers are
-# built for speed. The root benchmark checks the shared crate's scan budgets.
-[profile.release.package.boundary-detectors]
-opt-level = 3
-
-[profile.release.package.blake3]
-opt-level = 3
-
-[profile.release.package.regex]
-opt-level = 3
-
-[profile.release.package.aho-corasick]
-opt-level = 3
-
-[profile.release.package.memchr]
-opt-level = 3
-
-[profile.release.package.regex-automata]
-opt-level = 3
-
-[profile.release.package.base64]
-opt-level = 3
 
 [[bench]]
 name = "local_execution"
