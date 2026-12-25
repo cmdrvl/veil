@@ -90,26 +90,32 @@ In `BrokerContext::process` keep the fixed tool list and existing executable che
 to named and protected inputs for later registration. Today rejection can become
 a note, and append precedes the final allow audit. Fix those two decisions.
 
-1. Capture bounded streams through completion on direct and socket paths.
-   Check the existing detector views, plus source-copy checks on both nonempty
-   streams and the same joins in a **single comparison pass**. Keep the existing
-   combined 16 MiB stream cap and original validity checks. Charge join overhead
-   explicitly. Treat empty channels as absent. Apply even on nonzero tool exits.
-   Withhold on a recognized copy, unsupported encoding, coverage gap, source
-   change, size error, detector failure or hit. Scope any derived exception to an authentic
-   current-session or persisted approval. The current `registered_digests`
-   helper includes other sessions. Scanner silence or Bloom
-   misses cannot establish that an arbitrary transformation is safe.
-2. Prepare eligible stdout and eligible `--out` digests in memory. Never register
-   stderr or join views. Preserve exit and file eligibility rules. A rejected
-   file gets no read authority. Do not return arbitrary file notes, findings,
-   paths or tool error text on refusal. Preserve safe actionable reason codes.
+1. Capture both streams through completion on direct and socket paths at every
+   exit status. Keep the 16 MiB combined limit. Check each nonempty channel and,
+   when both exist, both orders joined exactly and with ASCII whitespace trimmed
+   at the seam. Skip empty views. The detector and copy checks share these views
+   (at most 5× the combined bytes). Build one join at a time. Keep pre-run hashes
+   and compare all views and eligible files in **one post-run source pass**.
+   Preserve exact matches at any length and existing normalized windows.
+   Withhold on a stream copy, invalid UTF-8, NUL, size error, detector failure
+   or hit. A source change or coverage gap invalidates the whole comparison.
+   Restrict `registered_digests` source exemptions to authentic persisted or
+   matching session approvals. Today it includes records from other sessions.
+   A fallback process ID cannot establish a matching session. Scanner silence
+   or Bloom misses cannot establish that an arbitrary transformation is safe.
+2. Prepare digests in memory. Clean stdout remains eligible at any exit status.
+   Only new eligible `--out` or `--output` files at exit 0 or 1 qualify. Never
+   register stderr or joins. A file-specific rejection excludes that file alone.
+   Return only bounded fixed reasons for skipped files, even on success. Never
+   include paths, raw notes, findings or tool error text in refusals.
    A file written directly by a legacy tool may already exist. Denial of registry
    access cannot retract that write or guarantee isolation from unmediated reads.
 3. Required audit of **authorization** must succeed before publishing any new
    authority. Then append a complete validated registry entry, then return only
-   the authorized result. If append fails, withhold the response and ignore torn
-   entries. Record a separate failure where possible. An authorized entry can
+   the authorized result. Serialize rotation and append across writers. Require
+   a complete authenticated LF-terminated line for lookup and source exemptions.
+   If append fails, withhold the result. Ensure a later append cannot complete
+   a torn line. Record a separate failure where possible. An authorized entry can
    survive disconnect after commit. Never claim the client received it.
    A transport can deliver a prefix of already approved output. It must never
    deliver a prefix before approval.
@@ -255,8 +261,8 @@ means no result. H uses existing deny, warn and logging rules.
 | H1 binary | C01/T01 | Inline 64/65, files 64/65/70/300/1024/1025 echoes under deny → only inline 65 and file 1025 hit limits. Protected last at 65/300/1024 → direct read. Move the existing opaque regression to 1025 and add the direct cases. |
 | H2 unit + binary | C02/T02, C03/T03 | Multi-command lines, quotes, nested groups with many separators, depth + sibling, substitutions, final trap action, repeated files, collected writes and each work limit ±1 → correct first stop, sibling retained, no crash or timeout. Four files of 1,024 echoes fit. One more file with a single echo hits the shared limit. Verify `dynamic_args` blocks opaque tails under deny, audits only under warn and permits under allow. A protected prefix read still blocks under `default = "deny"`. Existing oversized-file behavior unchanged. |
 | H3 differential | C04/T04 | Pre-change in-range corpus, assignments, redirects, cwd, warn, malformed scripts and realistic installer shapes → same verdicts and public fields, more precise reasons. Feed synthetic payloads only. Never execute installers. |
-| B1 direct + socket | C05/T05 | Synthetic raw memo on stdout, stderr, split in both orders and whitespace joins, nonzero exits, source race, gap, invalid text, limit ±1 → no copied bytes or registration. A clean authorized summary with empty stderr passes. |
-| B2 integration | C06/T06 | Fail final audit, tear append, replay cross-session, deny one file, disconnect after commit → no unauthorized later Read. Clean committed stdout and eligible file retain their intended scope. |
+| B1 direct + socket | C05/T05 | Synthetic raw memo on stdout, stderr, split in both orders and whitespace joins, nonzero exits, source race, gap, invalid text or overflow → no copied bytes or registration. Clean summary, warning, empty streams and clean 16 MiB combined pass unchanged. |
+| B2 integration | C06/T06 | Fail final audit, tear append just before LF then retry, replay cross-session, skip one file, disconnect after commit → no unauthorized later Read. Test clean stdout and new file eligibility separately at exits 0, 1 and 2. |
 | R1 unit + host | C07/T07, C08/T08 | Replay A, edit live path with preserved size/time, refresh B, change image, evict, revoke mid-run, restart host → pinned A until refresh, B only by new handle, stale requests refused and no late release. |
 | R2 integration | C09/T09 | 42 records and a private canary → Bash prints `Rows: 42` only. Empty → 0. Invalid, oversized, unapproved, foreign or filtered requests yield no fact. |
 | R3 Linux e2e | C10/T10, C11/T11 | Real long script plus probes of ambient inputs, sibling scratch, networking, held pipes, detached child, crash, host loss, cancellation and overflow → useful public success, zero forbidden access and zero surviving descendants. |
