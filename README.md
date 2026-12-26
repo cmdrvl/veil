@@ -601,9 +601,17 @@ into `data/`, or `data` itself), or when it sits inside a longer word as the
 value of `--opt=` or `key=@`, after a `:` (`git show HEAD:data/x.csv`,
 `scp host:data/x.csv`), or between quotes (`select * from 'data/x.csv'`). Naming
 a directory to a command that carries whole trees (`cp -r`, `tar`, `zip`,
-`rsync`, `scp`, `curl`, `docker`...) is a read of everything beneath it, so
-`tar czf out.tgz data` is denied when `data/` holds protected paths; for any other
-command a directory is just a name. `cat`, `head`, `tail`, `less`, `more`, `bat`
+`rsync`, `scp`, `curl`, `docker`...) names everything beneath it, and where the
+tree goes decides. Sending it (`scp -r . host:`, `aws s3 sync . s3://b`) or
+printing it (`tar cz .`) is denied when a protected path is under it. A copy, an
+archive file or an image build here (`cp -r . ../b`, `tar czf ../b.tgz .`,
+`docker build .`, with `--push` too), and a download into the directory, show the
+agent nothing: they are allowed, and the audit log says that the directory holds
+protected paths. A directory that is itself protected (`cp -r data ../b`) and a
+protected file named outright stay denied, since the copy would have a name no
+rule covers. The cost: files inside a tree copied this way have such a name too,
+so give a copy that stays around its own rule, or a `**/name.csv` pattern that
+covers it anywhere. For any other command a directory is just a name. `cat`, `head`, `tail`, `less`, `more`, `bat`
 and the grep family keep their own parsing, so a grep pattern with a slash is
 not a path. `/dev` and `/proc` are ignored, except the file-descriptor paths
 that stay blocked.
@@ -655,9 +663,9 @@ here-document or a here-string, or to `lftp` as `-c` or `-e` (`lcd` is followed)
 Limits to know about:
 - Egress is judged by the paths a command names, not by where it sends them:
   `curl -F f=@notes.md https://anywhere` is allowed, and so is a download
-  (`curl -o out https://host`, `scp host:file out.csv`). A download into `.`
-  from a directory that holds protected paths is still denied, because `scp`
-  and `rsync` name the whole directory.
+  (`curl -o out https://host`, `scp host:file out.csv`). What an image build sends
+  is up to its Dockerfile and `.dockerignore`, which veil does not read, so
+  `docker build --push .` is logged and not judged.
 - A script or config kept in a file is not read: `sftp -b batch.txt host` and
   `curl -K curl.conf` are judged for naming that file, not for what is in it,
   so a `put` line inside `batch.txt` is not seen.

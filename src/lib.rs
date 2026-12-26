@@ -712,7 +712,8 @@ fn evaluate_commands(
 
             let mut evaluation_input =
                 EvaluationInput::new(hook_input.tool, argv.path.clone(), command.argv_exposure)
-                    .with_argv_command(program.unwrap_or(""), command.argv_scans_directories);
+                    .with_argv_command(program.unwrap_or(""), command.argv_scans_directories)
+                    .with_directory_stays(command.argv_directory_stays && !argv.of_pattern);
             if argv.resolved {
                 evaluation_input = evaluation_input.with_canonical_path();
             }

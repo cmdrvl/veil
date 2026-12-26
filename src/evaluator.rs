@@ -45,6 +45,9 @@ pub struct EvaluationInput {
     /// Whether a directory path stands for everything beneath it. True unless
     /// the command only names the directory without reading it as a tree.
     pub scan_directories: bool,
+    /// What the command takes from a directory stays on this machine and is not
+    /// printed: protected paths beneath it are logged, not refused (bd-30b.6).
+    pub directory_stays: bool,
     /// The path is already canonical, as the extractor leaves one it resolved,
     /// so the evaluator does not walk it again.
     pub canonical: bool,
@@ -62,6 +65,7 @@ impl EvaluationInput {
             spine_invocation: None,
             argv_command: None,
             scan_directories: true,
+            directory_stays: false,
             canonical: false,
         }
     }
@@ -82,6 +86,13 @@ impl EvaluationInput {
     pub fn with_argv_command(mut self, command: &str, scan_directories: bool) -> Self {
         self.argv_command = Some(command.to_owned());
         self.scan_directories = scan_directories;
+        self
+    }
+
+    /// Says what the command does with a directory: see
+    /// [`EvaluationInput::directory_stays`].
+    pub fn with_directory_stays(mut self, stays: bool) -> Self {
+        self.directory_stays = stays;
         self
     }
 }
@@ -520,12 +531,36 @@ fn directory_scope_with(
         return None;
     }
 
-    let (reason, remediation) = match (
-        matcher.scan_directory_with(&input.path, max_entries, |path| {
-            registry.classify(path, matcher.is_safe(path)).is_some()
-        }),
-        input.argv_command.as_deref(),
-    ) {
+    let scan = matcher.scan_directory_with(&input.path, max_entries, |path| {
+        registry.classify(path, matcher.is_safe(path)).is_some()
+    });
+
+    // A copy, an archive or an image build that stays here shows the agent
+    // nothing. A directory that is itself protected is refused all the same:
+    // its files would get names no rule covers.
+    if input.directory_stays
+        && let Some(command) = input.argv_command.as_deref()
+    {
+        let holds = match &scan {
+            DirectoryScan::Clear => return None,
+            DirectoryScan::Protected(found) if *found == input.path => None,
+            DirectoryScan::Protected(_) => {
+                Some("a directory that holds protected paths".to_owned())
+            }
+            DirectoryScan::Unverified { max_entries } => Some(format!(
+                "a directory that holds more than {max_entries} entries, so veil cannot show that \
+                 it holds no protected paths"
+            )),
+        };
+        if let Some(holds) = holds {
+            return Some(recorded(format!(
+                "`{command}` names {holds}; what it takes from there is neither printed nor known \
+                 to leave this machine, so this is logged"
+            )));
+        }
+    }
+
+    let (reason, remediation) = match (scan, input.argv_command.as_deref()) {
         (DirectoryScan::Clear, _) => return None,
         (DirectoryScan::Protected(_), None) => (
             "a content search of this directory would read protected paths, and is blocked by \
@@ -640,13 +675,18 @@ pub(crate) fn dynamic_args_decision(
 /// the reason in the audit log. A script file is refused only for a protected
 /// path veil finds in it (bd-30b.2).
 pub(crate) fn logged(cause: &str) -> Decision {
+    recorded(format!(
+        "{cause}; a script file is refused only for a protected path veil finds in it, so this is logged"
+    ))
+}
+
+/// An allow whose reason goes to the audit log.
+fn recorded(reason: String) -> Decision {
     Decision {
         action: DecisionAction::Allow,
         label: InformationLabel::Public,
         clearance: Clearance::Derived,
-        reason: Some(format!(
-            "{cause}; a script file is refused only for a protected path veil finds in it, so this is logged"
-        )),
+        reason: Some(reason),
         severity: None,
         confidence: None,
         remediation: None,

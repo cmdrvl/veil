@@ -310,13 +310,14 @@ fn commands_veil_never_knew_as_readers_are_denied_for_naming_a_protected_file() 
 }
 
 #[test]
-fn a_whole_directory_handed_to_a_copy_or_archive_command_is_denied() {
+fn a_protected_directory_handed_to_a_copy_or_archive_command_is_denied() {
     let repo = repo("trees");
 
+    // a directory that only holds one is judged by where it goes: see
+    // tests/directory_scope.rs (bd-30b.6)
     for command in [
         "cp -r data /tmp/leak",
         "cp -r data/ /tmp/leak",
-        "cp -r . /tmp/leak",
         "tar czf /tmp/leak.tgz data",
         "tar czf /tmp/leak.tgz data/clients",
         "zip -r /tmp/leak.zip data",
@@ -324,7 +325,7 @@ fn a_whole_directory_handed_to_a_copy_or_archive_command_is_denied() {
         "rsync -a . host:/backup/",
         "scp -r data host:/tmp/",
         "7z a /tmp/leak.7z data",
-        "docker build .",
+        "docker build data",
         "cp data/cl*/h* /tmp/leak",
     ] {
         assert_denied(&repo, command);

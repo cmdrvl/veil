@@ -666,7 +666,11 @@ fn named_paths(names: &[String], cwd: &Path) -> Vec<ArgvPath> {
         };
 
         if !ignorable_system_path(&path) && seen.insert(path.clone()) {
-            found.push(ArgvPath { path, resolved });
+            found.push(ArgvPath {
+                path,
+                resolved,
+                of_pattern: false,
+            });
         }
     }
     found
@@ -683,6 +687,7 @@ fn extraction(program: &str, name: &str, source: ScriptSource) -> CommandExtract
         argv_paths: Vec::new(),
         argv_exposure: PathExposure::None,
         argv_scans_directories: false,
+        argv_directory_stays: false,
         unresolved: Vec::new(),
         cwd_unresolved: false,
         opaque: false,
@@ -1309,7 +1314,11 @@ fn path_words(kind: InterpreterKind, text: &str, already: &[PathBuf], cwd: &Path
         if ignorable_system_path(&path) || !seen.insert(path.clone()) {
             continue;
         }
-        found.push(ArgvPath { path, resolved });
+        found.push(ArgvPath {
+            path,
+            resolved,
+            of_pattern: false,
+        });
     }
 
     found

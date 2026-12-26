@@ -173,13 +173,15 @@ fn assert_denied(repo: &Repo, command: &str) -> Verdict {
 /// Allowed, with what veil could not work out in the audit log. Returns the
 /// record: the last the command leaves.
 fn assert_logged(repo: &Repo, command: &str, reason_class: &str) -> Value {
-    let before = repo.records().len();
+    // the log rotates when a long test fills it, so the count may also go down
+    let before = repo.records();
     assert_allowed(repo, command);
-    let records = repo.records();
-    let record = records[before..]
-        .last()
-        .unwrap_or_else(|| panic!("left no record: {command}"))
-        .clone();
+    let after = repo.records();
+    assert!(
+        after.len() != before.len() || after.last() != before.last(),
+        "left no record: {command}"
+    );
+    let record = after.last().expect("a record").clone();
 
     assert_eq!(record["decision"], "allow", "{record}");
     assert_eq!(record["would_deny"], false, "{record}");

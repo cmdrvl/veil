@@ -19,6 +19,7 @@ mod probes;
 mod redirect;
 mod script;
 mod sed;
+mod transfer;
 mod wrappers;
 mod written;
 
@@ -120,6 +121,9 @@ pub struct CommandExtraction {
     /// Whether a directory among `argv_paths` stands for everything beneath it.
     /// True for the commands that copy, archive or upload whole trees.
     pub argv_scans_directories: bool,
+    /// What the command takes from such a directory stays on this machine and
+    /// is not printed ([`transfer::stays`]).
+    pub argv_directory_stays: bool,
     /// Words that depend on something veil cannot resolve to a path: a
     /// variable it was not told the value of, a `$( )` result, or what `xargs`
     /// reads from standard input ([`STDIN_ARGUMENTS`]). As written (bd-2mi).
@@ -190,6 +194,9 @@ pub struct ScriptSource {
 pub struct ArgvPath {
     pub path: PathBuf,
     pub resolved: bool,
+    /// A directory named only as the start of a pattern: the command is handed
+    /// files in it, which veil cannot see, and not the directory.
+    pub of_pattern: bool,
 }
 
 /// How many words of one command veil resolves against the filesystem for the
@@ -208,6 +215,7 @@ impl CommandExtraction {
             argv_paths: Vec::new(),
             argv_exposure: PathExposure::None,
             argv_scans_directories: false,
+            argv_directory_stays: false,
             unresolved: Vec::new(),
             cwd_unresolved: false,
             opaque: false,
@@ -328,6 +336,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
             argv_paths: Vec::new(),
             argv_exposure: PathExposure::None,
             argv_scans_directories: false,
+            argv_directory_stays: false,
             unresolved: Vec::new(),
             cwd_unresolved: command.cwd_unresolved,
             opaque: true,
@@ -510,6 +519,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
         argv_paths,
         argv_exposure,
         argv_scans_directories,
+        argv_directory_stays: argv_scans_directories && transfer::stays(program, &handed),
         unresolved,
         cwd_unresolved: command.cwd_unresolved,
         opaque: false,
@@ -801,7 +811,7 @@ fn argv_paths(
 
     let patterns = &command.patterns;
     for word in argv_path_words(program, &args, &handed, patterns, named, names_stand) {
-        let mut resolve = |raw: &str, found: &mut Vec<ArgvPath>| {
+        let mut resolve = |raw: &str, of_pattern: bool, found: &mut Vec<ArgvPath>| {
             let resolved = budget > 0;
             let path = if resolved {
                 budget -= 1;
@@ -816,15 +826,26 @@ fn argv_paths(
                 return;
             };
 
-            if ignorable_system_path(&path) || !seen.insert(path.clone()) {
+            if ignorable_system_path(&path) {
                 return;
             }
-            found.push(ArgvPath { path, resolved });
+            if !seen.insert(path.clone()) {
+                // named both ways (`cp . ./*`), it is judged as a pattern's
+                if of_pattern && let Some(known) = found.iter_mut().find(|p| p.path == path) {
+                    known.of_pattern = true;
+                }
+                return;
+            }
+            found.push(ArgvPath {
+                path,
+                resolved,
+                of_pattern,
+            });
         };
 
-        resolve(&word.text, &mut found);
+        resolve(&word.text, false, &mut found);
         if reads && let Some(directory) = directory_before_wildcard(&word.text, word.expanded) {
-            resolve(&directory, &mut found);
+            resolve(&directory, true, &mut found);
         }
     }
 
