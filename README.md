@@ -962,7 +962,13 @@ argument it cannot resolve to a path is a reason to deny, not to allow.
 veil first resolves what it can from the command text: simple assignments
 (`f=.env; cat $f`, `export F=.env`), `$HOME`, `~` and `$PWD`, brace lists, quote
 removal, ANSI-C strings (`$'.e\x6ev'`), and `for f in a b c; do cat $f; done`,
-which judges every word of the list. A name is trusted only when it is assigned
+which judges every word of the list. An array (`L=(a b)`) is a list of words, not
+of commands: nothing in it runs but its `$( )`, and `"${L[@]}"`, `${L[*]}`,
+`${L[0]}` and `$L` are judged for the entries they stand for, as the command too
+(`CMD=(cat .env); "${CMD[@]}"`). Of an array or a loop list that veil knows only
+in part (an entry it cannot resolve, `L+=( )`, `L[1]=x`, an index such as
+`${L[$i]}`), every entry it does know is judged, and the word is unresolved as
+well. Any other name is trusted only when it is assigned
 once in the command string. A name that is assigned twice, appended to (`+=`), or
 set by `read`, `select`, `mapfile`, `getopts`, `printf -v` or a `for` with no list
 is unknown, and `$PWD` is unknown after a `cd`. An unresolved word is then

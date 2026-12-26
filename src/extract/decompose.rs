@@ -485,6 +485,34 @@ impl Run {
         self.segments += 1;
         true
     }
+
+    /// Records the arrays a segment assigns. `false` when their entries cannot
+    /// be read as words.
+    fn assign_lists(&mut self, lists: &[ListAssignment]) -> bool {
+        for list in lists {
+            if self
+                .budget
+                .as_ref()
+                .is_some_and(|budget| !budget.bytes(list.entries.len()))
+            {
+                return false;
+            }
+            let Some(words) =
+                expand::raw_words(&list.entries).and_then(|raw| self.vars.words(&raw, &self.env))
+            else {
+                return false;
+            };
+            if !self.skip_assignments {
+                let known = words.iter().filter(|word| word.unresolved.is_none());
+                self.assigned.extend(known.map(|word| word.text.clone()));
+            }
+            if self.vars.may_be_inherited(&list.entries) {
+                self.vars.doubt(&list.name);
+            }
+            self.vars.assign_list(&list.name, &words, list.appends);
+        }
+        true
+    }
 }
 
 /// The simple commands in `command`, in the order they would run: a
@@ -779,8 +807,19 @@ fn script_body(
                 // program after it, which veil does not read, so the statement
                 // goes on to be judged as a command naming that path.
                 run.lookup_changed |= lookup::changes_lookup(&raw, false);
-                if let Some(pairs) = expand::assignment_words(&raw) {
+                let pairs = expand::assignment_words(&raw);
+                if !run.assign_lists(&segment.lists) {
+                    run.failed = true;
+                    if run.in_script() {
+                        continue;
+                    }
+                    return;
+                }
+                if let Some(pairs) = pairs {
                     for (name, written) in pairs {
+                        if segment.lists.iter().any(|list| list.name == name) {
+                            continue;
+                        }
                         let value = run.vars.value(&written, &run.env);
                         if !run.skip_assignments
                             && let Some(value) = &value
@@ -1039,9 +1078,9 @@ fn shell_directory_after(
     }
 }
 
-/// The loop variable and words of a `for name in words` header, the words as
-/// `None` when any of them could not be resolved. `None` for any other command.
-fn for_header(words: &[Word]) -> Option<(&str, Option<Vec<String>>)> {
+/// The loop variable of a `for name in words` header and what it stands for.
+/// `None` for any other command.
+fn for_header(words: &[Word]) -> Option<(&str, expand::Values)> {
     let start = words
         .iter()
         .position(|word| !is_leading_keyword(&word.text))?;
@@ -1055,12 +1094,7 @@ fn for_header(words: &[Word]) -> Option<(&str, Option<Vec<String>>)> {
         return None;
     }
 
-    let list = &header[3..];
-    let values = list
-        .iter()
-        .all(|word| word.unresolved.is_none())
-        .then(|| list.iter().map(|word| word.text.clone()).collect());
-    Some((name, values))
+    Some((name, expand::Values::of(&header[3..])))
 }
 
 /// Asked before assignments and loop headers are taken off a segment, which is
@@ -1220,6 +1254,16 @@ struct Segment {
     /// Bodies of `$( )`, backticks and `<( )` found in `text`, and in an
     /// expanding here-document body.
     substitutions: Vec<String>,
+    /// The arrays assigned here. `text` has `name=` or `name+=` for each.
+    lists: Vec<ListAssignment>,
+}
+
+/// `name=(entries)` or `name+=(entries)`.
+struct ListAssignment {
+    name: String,
+    appends: bool,
+    /// As written, on one line and without comments.
+    entries: String,
 }
 
 impl Segment {
@@ -1285,6 +1329,9 @@ fn scan_at(text: &str, failed_at: &mut usize, budget: Option<&FileBudget>) -> Op
     // of a redirection operator that may go on (`>` of `>>`, `>&`, `>|`).
     let mut fd = false;
     let mut in_operator = false;
+    // The array assignment being read: where its `)` is and where in the text
+    // of the segment its entries start.
+    let mut list: Option<(usize, usize, ListAssignment)> = None;
     let mut i = 0;
 
     while i < bytes.len() {
@@ -1435,6 +1482,23 @@ fn scan_at(text: &str, failed_at: &mut usize, budget: Option<&FileBudget>) -> Op
                     .map(|name| name.strip_suffix('+').unwrap_or(name))
                     .is_some_and(|name| matches!(name, "path" | "fpath" | "module_path"));
                 current.changes_lookup |= defines_function || zsh_path;
+                if list.is_none()
+                    && !word_start
+                    && let Some(assigned) = last_word.and_then(|word| word.strip_suffix('='))
+                    && let name = assigned.strip_suffix('+').unwrap_or(assigned)
+                    && expand::is_name(name)
+                    && let Some(end) = list_end(text, i + 1)
+                {
+                    let entries = ListAssignment {
+                        name: name.to_owned(),
+                        appends: assigned.ends_with('+'),
+                        entries: String::new(),
+                    };
+                    list = Some((end, current.text.len(), entries));
+                    i += 1;
+                    word_start = true;
+                    continue;
+                }
                 end_segment(
                     &mut segments,
                     &mut current,
@@ -1445,6 +1509,21 @@ fn scan_at(text: &str, failed_at: &mut usize, budget: Option<&FileBudget>) -> Op
                 );
                 cwd_scopes.push(next_scope);
                 next_scope += 1;
+                i += 1;
+                word_start = true;
+            }
+            b')' if list.as_ref().is_some_and(|(end, ..)| *end == i) => {
+                // the entries leave the text, which keeps `name=`
+                if let Some((_, start, mut assignment)) = list.take() {
+                    assignment.entries = current.text.split_off(start);
+                    current.lists.push(assignment);
+                }
+                i += 1;
+                word_start = false;
+            }
+            // a line break inside an array only parts its entries
+            b'\n' if list.as_ref().is_some_and(|(end, ..)| i < *end) => {
+                current.text.push(' ');
                 i += 1;
                 word_start = true;
             }
@@ -1736,6 +1815,41 @@ static DOUBLE_QUOTE_STOPS: [bool; 256] = expand::byte_table(b"\"\\`$");
 
 /// Bytes with an arm of their own inside a backtick body.
 static BACKTICK_STOPS: [bool; 256] = expand::byte_table(b"`\\");
+
+/// The index of the `)` closing an array whose entries start at `from`. `None`
+/// when what follows cannot be entries: the shell takes no bare operator or `(`
+/// there, so `[[ $x =~ a=(b|c) ]]` is no array. That also ends the look at the
+/// next `(`, so many of them in a row cost no more than one pass over the text.
+fn list_end(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut word_start = true;
+    let mut i = from;
+
+    while i < bytes.len() {
+        let starts_word = std::mem::replace(&mut word_start, false);
+        match bytes[i] {
+            b')' => return Some(i),
+            b'\\' => i += text[i + 1..].chars().next()?.len_utf8(),
+            b'\'' => i += 1 + text[i + 1..].find('\'')?,
+            b'"' => i = skip_double_quoted(text, i)? - 1,
+            b'`' => i = backtick_body(text, i)?.1,
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => i = expand::ansi_c_end(text, i + 1)?,
+            b'$' | b'<' | b'>' if bytes.get(i + 1) == Some(&b'(') => {
+                i = matching_paren(text, i + 2)?;
+            }
+            b'#' if starts_word => {
+                i += text[i..].find('\n')?;
+                word_start = true;
+            }
+            b' ' | b'\t' | b'\n' => word_start = true,
+            b'(' | b';' | b'&' | b'|' | b'<' | b'>' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    None
+}
 
 /// The index of the `)` closing a substitution whose body starts at `from`.
 /// Parentheses inside quotes, escapes and nested backticks do not count.
@@ -2852,6 +2966,56 @@ mod tests {
             }
         }
         best
+    }
+
+    #[test]
+    fn arrays_cost_no_more_than_the_words_they_stand_for() {
+        let uses = |entries: usize, uses: usize, word: &str| {
+            format!(
+                "L=({})\n{}",
+                "src/a.rs ".repeat(entries),
+                format!("echo {word}\n").repeat(uses)
+            )
+        };
+        // Text that opens what it does not close, or names an array over and
+        // over: 8 times the bytes may not cost 64 times as much.
+        for (name, unit, tail) in [
+            ("unclosed arrays", "a=(", ""),
+            ("unclosed arrays with words", "a=(b ", ""),
+            ("entries set one by one", "a]=x ", ""),
+            ("appended entries", "L+=(a b)\n", ""),
+            ("unclosed references", "${L[", ""),
+            ("nested references", "${L[", "}"),
+            ("references in one word", "${L[9]}", ""),
+        ] {
+            let text = |count: usize| format!("L=(b)\necho \\\n{}{tail}", unit.repeat(count));
+            let (small, large) = (text(400), text(3200));
+            let run = |text: &str| {
+                let bounded =
+                    decompose_bounded(text, &ShellEnv::default(), Some(Default::default()), true);
+                std::hint::black_box(bounded);
+            };
+            let best = best_times(5, &mut [&mut || run(&small), &mut || run(&large)]);
+            let growth = best[1] / best[0];
+            eprintln!("{name}: {:.0} us, {growth:.1}x", best[1] * 1e6);
+            assert!(growth < 24.0, "{name}: 8 times the text took {growth:.1}x");
+        }
+
+        // A script that uses a long list over and over stops at the budget.
+        for word in ["\"${L[@]}\"", "\"${L[$i]}\"", "\"${L[*]}\""] {
+            let text = uses(4000, 3000, word);
+            let started = std::time::Instant::now();
+            let (_, stop) =
+                decompose_bounded(&text, &ShellEnv::default(), Some(Default::default()), true);
+            eprintln!("{word} in a script: {:?}", started.elapsed());
+            assert_eq!(stop.expect("stops").cause, Stop::Work, "{word}");
+        }
+
+        // Typed, the words one command is given by its arrays are limited.
+        let typed = decompose(&uses(200, 1, &"\"${L[@]}\" ".repeat(64)));
+        let echo = typed.last().expect("echo");
+        assert!(echo.argv.len() < 5000, "{} words", echo.argv.len());
+        assert!(!echo.unresolved.is_empty());
     }
 
     #[test]

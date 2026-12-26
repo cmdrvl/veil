@@ -17,7 +17,12 @@
 //! branch runs, so every reference to it is unresolved. Assignments are tracked
 //! in text order with no scoping: `(f=x); cat $f` sees `f=x` although a shell
 //! would not. That errs toward judging more, not less.
+//!
+//! A loop variable and an array (`L=(a b)`, `"${L[@]}"`) stand for each of their
+//! values in turn. What is known of one is judged even where it is not all there
+//! is: the word then adds what is known, and an unresolved word (bd-30b.3).
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -89,14 +94,76 @@ pub(super) struct Word {
 /// The characters that make an unquoted word a pattern.
 pub(super) const PATTERN_CHARS: [char; 3] = ['*', '?', '['];
 
+/// The most values one name stands for: in what was typed, and in a script,
+/// where the budget bounds the work as well. Past it the name is unresolved.
+const MAX_TYPED_VALUES: usize = 256;
+const MAX_FILE_VALUES: usize = 4096;
+
+/// The longest `[subscript]` ahead of a `=` that is looked for.
+const MAX_SUBSCRIPT: usize = 256;
+
+/// The most words one command is given by names that stand for several.
+const MAX_HELD_WORDS: usize = 4096;
+
+/// One of the values a name stands for.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Held {
+    text: String,
+    /// The shell expanded it where it was assigned (`L=(data/*.csv)`), so it
+    /// names files even where the name is quoted.
+    pattern: bool,
+}
+
+/// What a loop variable or an array stands for.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Values {
+    held: Vec<Held>,
+    /// There are more, or others, that veil does not know: a word that uses the
+    /// name is judged for the values here and is unresolved as well.
+    partial: bool,
+}
+
+impl Values {
+    pub(super) fn of(words: &[Word]) -> Self {
+        Self {
+            held: words
+                .iter()
+                .filter(|word| word.unresolved.is_none())
+                .map(|word| Held {
+                    text: word.text.clone(),
+                    pattern: word.pattern,
+                })
+                .collect(),
+            partial: words.iter().any(|word| word.unresolved.is_some()),
+        }
+    }
+}
+
+/// What one use of a name stands for: see [`Values`].
+struct Uses<'a> {
+    held: Cow<'a, [Held]>,
+    partial: bool,
+}
+
+/// An array.
+#[derive(Clone, Debug, Default)]
+struct List {
+    values: Values,
+    /// An entry is written `[key]=value`, so the entries are not numbered in the
+    /// order they stand.
+    keyed: bool,
+}
+
 /// The variables of one command string whose values veil is sure of.
 #[derive(Default)]
 pub(super) struct Vars {
     budget: Option<std::rc::Rc<super::decompose::FileBudget>>,
     values: BTreeMap<String, String>,
-    /// The loop variables of `for name in words; do ...; done` whose words are
-    /// all known: a word that uses one stands for each value in turn.
-    loops: BTreeMap<String, Vec<String>>,
+    /// The loop variables of `for name in words; do ...; done`: a word that uses
+    /// one stands for each value in turn.
+    loops: BTreeMap<String, Values>,
+    /// The arrays: a word that uses `"${name[@]}"` stands for each entry.
+    lists: BTreeMap<String, List>,
     /// Names whose value was worked out from one the shell may not hold: see
     /// [`Vars::may_be_inherited`].
     doubtful: BTreeSet<String>,
@@ -115,7 +182,7 @@ pub(super) struct Vars {
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     env: &'a ShellEnv,
-    binding: &'a [(&'a str, &'a str)],
+    binding: &'a [(&'a str, &'a Held)],
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -141,6 +208,7 @@ impl Vars {
             budget,
             values: BTreeMap::new(),
             loops: BTreeMap::new(),
+            lists: BTreeMap::new(),
             doubtful: BTreeSet::new(),
             named: Cell::new(0),
             command: command.to_owned(),
@@ -168,17 +236,68 @@ impl Vars {
     }
 
     /// Records `for name in values`: until the loop ends the name stands for
-    /// each of `values`. `None` (a list veil cannot resolve) or too many values
-    /// forgets the name.
-    pub(super) fn assign_loop(&mut self, name: &str, values: Option<Vec<String>>) {
+    /// each of `values`. A name set anywhere else too is known only in part.
+    pub(super) fn assign_loop(&mut self, name: &str, mut values: Values) {
         self.values.remove(name);
-        match values {
-            Some(values) if !self.unknown().contains(name) && values.len() <= MAX_BRACE_WORDS => {
-                self.loops.insert(name.to_owned(), values);
+        values.partial |= self.unknown().contains(name);
+        self.keep_to_limit(&mut values);
+        self.loops.insert(name.to_owned(), values);
+    }
+
+    /// Records `name=(words)`, or `name+=(words)` when `appends`. For a name set
+    /// more than once the entries add up, since veil does not know which were
+    /// the last (a branch or a loop may have run either).
+    pub(super) fn assign_list(&mut self, name: &str, words: &[Word], appends: bool) {
+        let unknown = self.unknown().contains(name);
+        self.loops.remove(name);
+
+        let mut list = List::default();
+        if appends || unknown {
+            list = self.lists.remove(name).unwrap_or_default();
+            if let Some(text) = self.values.remove(name)
+                && list.values.held.is_empty()
+            {
+                list.values.held.push(Held {
+                    text,
+                    pattern: false,
+                });
+            }
+        }
+
+        let mut added = Values::of(words);
+        for entry in &mut added.held {
+            if entry.text.starts_with('[')
+                && let Some((_, value)) = entry.text.split_once("]=")
+            {
+                entry.pattern &= value.contains(PATTERN_CHARS);
+                entry.text = value.to_owned();
+                list.keyed = true;
+            }
+        }
+        list.values.held.append(&mut added.held);
+        list.values.partial |= added.partial || unknown;
+        self.keep_to_limit(&mut list.values);
+
+        // `$name` is the first entry
+        match list.values.held.first() {
+            Some(first) if !list.values.partial && !list.keyed => {
+                self.values.insert(name.to_owned(), first.text.clone());
             }
             _ => {
-                self.loops.remove(name);
+                self.values.remove(name);
             }
+        }
+        self.lists.insert(name.to_owned(), list);
+    }
+
+    fn keep_to_limit(&self, values: &mut Values) {
+        let most = match self.budget {
+            Some(_) => MAX_FILE_VALUES,
+            None => MAX_TYPED_VALUES,
+        };
+        if values.held.len() > most {
+            values.held.truncate(most);
+            values.partial = true;
         }
     }
 
@@ -190,11 +309,13 @@ impl Vars {
     /// out from such a use. A `cd` asks, since what is read after it is named
     /// from there; a reader's arguments do not (bd-bow).
     pub(super) fn may_be_inherited(&self, written: &str) -> bool {
-        if self.values.is_empty() && self.loops.is_empty() {
+        if self.values.is_empty() && self.loops.is_empty() && self.lists.is_empty() {
             return false;
         }
         names_used(written).any(|name| {
-            (self.values.contains_key(name) || self.loops.contains_key(name))
+            (self.values.contains_key(name)
+                || self.loops.contains_key(name)
+                || self.lists.contains_key(name))
                 && (self.doubtful.contains(name) || std::env::var_os(name).is_some())
         })
     }
@@ -235,21 +356,23 @@ impl Vars {
         }
     }
 
-    fn lookup(&self, name: &str, env: &ShellEnv, binding: &[(&str, &str)]) -> Option<String> {
+    fn lookup(&self, name: &str, env: &ShellEnv, binding: &[(&str, &Held)]) -> Option<String> {
+        let bound = binding
+            .iter()
+            .find(|(bound, _)| *bound == name)
+            .map(|(_, held)| held.text.as_str());
         if let Some(budget) = &self.budget {
-            let size = binding
-                .iter()
-                .find(|(bound, _)| *bound == name)
-                .map(|(_, v)| v.len())
-                .or_else(|| self.values.get(name).map(String::len))
-                .unwrap_or_default();
+            let size = bound
+                .or_else(|| self.values.get(name).map(String::as_str))
+                .map_or(0, str::len);
             if !budget.bytes(size) {
                 return None;
             }
         }
-        let known = if let Some((_, value)) = binding.iter().find(|(bound, _)| *bound == name) {
-            Some((*value).to_owned())
-        } else if let Some(value) = self.values.get(name) {
+        if let Some(value) = bound {
+            return Some(value.to_owned());
+        }
+        let known = if let Some(value) = self.values.get(name) {
             Some(value.clone())
         } else {
             match name {
@@ -273,6 +396,7 @@ impl Vars {
         let mut words = Vec::with_capacity(raw.len());
 
         for &written in raw {
+            let written = &*without_unset_guard(written);
             if self.is_unresolved_on_its_own(written) {
                 // `$name` that nothing sets, or a lone `$( )` result: the word
                 // reads as itself and cannot be resolved, which is all the
@@ -300,7 +424,13 @@ impl Vars {
                             self.push_alternative(written, alternative, env, &mut words)?;
                         }
                     }
-                    None => self.push_word(written, written, true, &[], env, &mut words)?,
+                    None => {
+                        self.push_word(written, written, true, &[], env, &mut words)?;
+                        // the list left in it is one the shell expands
+                        if let Some(word) = words.last_mut() {
+                            word.pattern = true;
+                        }
+                    }
                 }
             }
         }
@@ -309,8 +439,9 @@ impl Vars {
     }
 
     /// Adds the words one alternative of `written` becomes: one for each value
-    /// of the loop variables it uses, and one when it uses none. A loop that
-    /// would make more than [`MAX_BRACE_WORDS`] words is left unresolved.
+    /// of the loop variables and arrays it uses, and one when it uses none. A
+    /// combination that would make more than [`MAX_BRACE_WORDS`] words is left
+    /// unresolved, and what is known in part adds an unresolved word.
     fn push_alternative(
         &self,
         written: &str,
@@ -318,29 +449,34 @@ impl Vars {
         env: &ShellEnv,
         words: &mut Vec<Word>,
     ) -> Option<()> {
-        let names = if self.loops.is_empty() {
-            Vec::new()
-        } else {
-            self.loops_used_by(alternative)
-        };
-        if names.is_empty() {
+        let used = self.held_by(alternative);
+        if used.is_empty() {
             return self.push_word(written, alternative, false, &[], env, words);
         }
 
         // Every combination of values, so that each path a loop would reach is
         // judged: `cat $f` over `a b` is `cat a b`.
-        let mut bindings: Vec<Vec<(&str, &str)>> = vec![Vec::new()];
-        for name in names {
-            let values = &self.loops[name];
-            if bindings.len().saturating_mul(values.len()) > MAX_BRACE_WORDS {
+        let nothing = Held::default();
+        let most = match used.as_slice() {
+            [_] => MAX_HELD_WORDS.saturating_sub(words.len()),
+            _ => MAX_BRACE_WORDS,
+        };
+        let mut bindings: Vec<Vec<(&str, &Held)>> = vec![Vec::new()];
+        for (name, values) in &used {
+            // `"${empty[@]}"` is no word, `x"${empty[@]}"` is `x`
+            let absent = values.held.is_empty()
+                && !values.partial
+                && alternative.trim_matches('"').len() > name.len() + "${}".len();
+            if bindings.len().saturating_mul(values.held.len()) > most {
                 return self.push_word(written, alternative, true, &[], env, words);
             }
             bindings = bindings
                 .iter()
                 .flat_map(|so_far| {
-                    values.iter().map(move |value| {
+                    let values = values.held.iter().chain(absent.then_some(&nothing));
+                    values.map(move |value| {
                         let mut next = so_far.clone();
-                        next.push((name, value.as_str()));
+                        next.push((*name, value));
                         next
                     })
                 })
@@ -350,37 +486,123 @@ impl Vars {
         for binding in &bindings {
             self.push_word(written, alternative, false, binding, env, words)?;
         }
+        if used.iter().any(|(_, values)| values.partial) {
+            self.push_word(written, alternative, true, &[], env, words)?;
+        }
         Some(())
     }
 
-    /// The loop variables `text` refers to as `$name` or `${name}`. A reference
-    /// inside single quotes counts too: that only adds alternatives.
-    fn loops_used_by(&self, text: &str) -> Vec<&str> {
-        let mut used: Vec<&str> = Vec::new();
+    /// The loop variables and arrays `text` uses outside single quotes, each by
+    /// what stands between its braces, or its name where it has none.
+    fn held_by<'t>(&self, text: &'t str) -> Vec<(&'t str, Uses<'_>)> {
+        let mut used: Vec<(&str, Uses<'_>)> = Vec::new();
+        if self.loops.is_empty() && self.lists.is_empty() {
+            return used;
+        }
 
-        for (position, _) in text.match_indices('$') {
-            let rest = &text[position + 1..];
-            let (rest, braced) = match rest.strip_prefix('{') {
-                Some(inside) => (inside, true),
-                None => (rest, false),
-            };
-            let length = rest
-                .bytes()
-                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                .count();
-            let name = &rest[..length];
-            if braced && !rest[length..].starts_with('}') {
-                continue;
+        let bytes = text.as_bytes();
+        let last_brace = text.rfind('}').unwrap_or(0);
+        let mut quote = Quote::None;
+        let mut i = 0;
+        while i < bytes.len() {
+            match (quote, bytes[i]) {
+                (Quote::Single, b'\'') => quote = Quote::None,
+                (Quote::Single, _) => {}
+                (Quote::None, b'\'') => quote = Quote::Single,
+                (Quote::None, b'"') => quote = Quote::Double,
+                (Quote::Double, b'"') => quote = Quote::None,
+                // the byte after it is no quote and no `$`
+                (_, b'\\') => i += 1,
+                (_, b'$') => {
+                    let rest = &text[i + 1..];
+                    let (name, values) = match rest.strip_prefix('{') {
+                        // nothing closes it, or any after it
+                        Some(_) if i >= last_brace => ("", None),
+                        Some(inside) => {
+                            let body = inside.split('}').next().unwrap_or_default();
+                            i += body.len() + "{}".len();
+                            (body, self.held_in(body, quote == Quote::Double))
+                        }
+                        None => {
+                            let length = rest
+                                .bytes()
+                                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                                .count();
+                            let name = &rest[..length];
+                            i += length;
+                            (name, self.held_as(name))
+                        }
+                    };
+                    if let Some(values) = values
+                        && !used.iter().any(|(known, _)| *known == name)
+                    {
+                        used.push((name, values));
+                    }
+                }
+                _ => {}
             }
-            if let Some((known, _)) = self.loops.get_key_value(name)
-                && !self.unknown().contains(name)
-                && !used.contains(&known.as_str())
-            {
-                used.push(known.as_str());
-            }
+            i += 1;
         }
 
         used
+    }
+
+    /// What `$name` stands for, when that is a loop variable, or an array whose
+    /// first entry veil is not sure of and which may be any of them.
+    fn held_as(&self, name: &str) -> Option<Uses<'_>> {
+        if let Some(values) = self.loops.get(name) {
+            return Some(Uses {
+                held: Cow::Borrowed(&values.held),
+                partial: values.partial,
+            });
+        }
+        let list = self.lists.get(name)?;
+        list.values.partial.then_some(Uses {
+            held: Cow::Borrowed(&list.values.held),
+            partial: true,
+        })
+    }
+
+    /// What `${body}` stands for, when that is a loop variable or part of an
+    /// array: `name`, `name[@]`, `name[*]`, `name[3]`. A part veil does not work
+    /// out (`name[$i]`, `name[@]:1`) may be any of the entries.
+    fn held_in(&self, body: &str, quoted: bool) -> Option<Uses<'_>> {
+        let Some((name, rest)) = body.split_once('[') else {
+            return self.held_as(body);
+        };
+        let list = self.lists.get(name)?;
+        let (index, operator) = rest.split_once(']')?;
+        let values = &list.values;
+        let any_of_them = || Uses {
+            held: Cow::Borrowed(&values.held),
+            partial: true,
+        };
+        if values.partial || !operator.is_empty() {
+            return Some(any_of_them());
+        }
+
+        let one = |held| Uses {
+            held: Cow::Owned(vec![held]),
+            partial: false,
+        };
+        Some(match index {
+            // in quotes it is one word
+            "*" if quoted => {
+                let texts: Vec<&str> = values.held.iter().map(|held| held.text.as_str()).collect();
+                one(Held {
+                    text: texts.join(" "),
+                    pattern: false,
+                })
+            }
+            "@" | "*" => Uses {
+                held: Cow::Borrowed(&values.held),
+                partial: false,
+            },
+            _ => match index.parse::<usize>() {
+                Ok(at) if !list.keyed => one(values.held.get(at).cloned().unwrap_or_default()),
+                _ => any_of_them(),
+            },
+        })
     }
 
     /// Substitutes and unquotes one alternative of `written`, and adds the word
@@ -390,12 +612,14 @@ impl Vars {
         written: &str,
         alternative: &str,
         too_many: bool,
-        binding: &[(&str, &str)],
+        binding: &[(&str, &Held)],
         env: &ShellEnv,
         words: &mut Vec<Word>,
     ) -> Option<()> {
+        // a word that comes of a short name costs what a word costs
+        let cost = alternative.len() + binding.len() * std::mem::size_of::<Word>();
         if let Some(budget) = &self.budget
-            && !budget.bytes(alternative.len())
+            && !budget.bytes(cost)
         {
             return None;
         }
@@ -407,7 +631,7 @@ impl Vars {
 
         let unresolved = (processed.unresolved || too_many).then(|| self.named_unresolved(written));
         words.push(Word {
-            pattern: processed.pattern || (too_many && processed.text.contains('{')),
+            pattern: processed.pattern || binding.iter().any(|(_, held)| held.pattern),
             text: processed.text,
             unresolved,
             // as written: a quoted `>` or one out of a variable is an argument
@@ -443,6 +667,7 @@ impl Vars {
                     && !matches!(name, "HOME" | "PWD")
                     && !self.values.contains_key(name)
                     && !self.loops.contains_key(name)
+                    && !self.lists.contains_key(name)
             }
             _ => false,
         }
@@ -459,7 +684,7 @@ impl Vars {
     /// backslashes and inserts the value of each `$name` it knows, literally. A
     /// value is never read again for quotes, `$` or blanks. `binding` gives the
     /// loop variables one value each.
-    fn process(&self, raw: &str, env: &ShellEnv, binding: &[(&str, &str)]) -> Processed {
+    fn process(&self, raw: &str, env: &ShellEnv, binding: &[(&str, &Held)]) -> Processed {
         let bytes = raw.as_bytes();
         let mut out = String::with_capacity(raw.len());
         let mut unresolved = false;
@@ -611,7 +836,7 @@ impl Vars {
                 };
                 let end = at + 1 + close + 1;
                 let body = &rest[1..close];
-                if !is_name(body) {
+                if !is_name(body) && !scope.binding.iter().any(|(bound, _)| *bound == body) {
                     // `${f:-x}`, `${#f}`, `${f%.csv}`, `${10}`
                     out.push_str(&raw[at..end]);
                     *unresolved = true;
@@ -667,6 +892,29 @@ struct Processed {
     quoted: bool,
     /// See [`Word::pattern`].
     pattern: bool,
+}
+
+/// `"${name[@]}"` for `${name[@]+"${name[@]}"}`, which scripts write so that an
+/// empty array is not an unset variable. Any other word is returned as it is.
+fn without_unset_guard(word: &str) -> Cow<'_, str> {
+    // Most words have no `$` at all: ask for the cheap things first.
+    let guarded = word
+        .trim_matches('"')
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .and_then(|rest| rest.split_once('+'))
+        .and_then(|(array, value)| {
+            let array = array.strip_suffix(':').unwrap_or(array);
+            let inner = value
+                .trim_matches('"')
+                .strip_prefix("${")?
+                .strip_suffix('}')?;
+            (array == inner && array.ends_with("[@]")).then_some(array)
+        });
+    match guarded {
+        Some(array) => Cow::Owned(format!("\"${{{array}}}\"")),
+        None => Cow::Borrowed(word),
+    }
 }
 
 /// Whether a written word has anything the expansion or the unquoting would
@@ -1017,7 +1265,17 @@ fn unknowable_names(command: &str) -> BTreeSet<String> {
 
     for (position, _) in command.match_indices('=') {
         let append = position > 0 && bytes[position - 1] == b'+';
-        let end = position - usize::from(append);
+        let mut end = position - usize::from(append);
+        // `name[1]=x` changes one entry
+        let element = end > 0 && bytes[end - 1] == b']';
+        if element {
+            // no further back than a subscript goes, however many `]=` there are
+            let near = end.saturating_sub(MAX_SUBSCRIPT);
+            end = bytes[near..end]
+                .iter()
+                .rposition(|byte| *byte == b'[')
+                .map_or(0, |at| near + at);
+        }
         let start = bytes[..end]
             .iter()
             .rposition(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
@@ -1027,7 +1285,7 @@ fn unknowable_names(command: &str) -> BTreeSet<String> {
             continue;
         }
 
-        if append {
+        if append || element {
             unknown.insert(name.to_owned());
         } else {
             *counts.entry(name.to_owned()).or_default() += 1;
@@ -1678,7 +1936,8 @@ mod tests {
     fn a_word_that_is_unresolved_on_its_own_is_what_the_general_path_makes_of_it() {
         let mut vars = Vars::for_command("f=a; for l in x y; do cat $l; done");
         vars.assign("f", Some("a".to_owned()));
-        vars.assign_loop("l", Some(vec!["x".to_owned(), "y".to_owned()]));
+        let values = plain_words("x y").expect("plain");
+        vars.assign_loop("l", Values::of(&values));
         let home = ShellEnv {
             cwd: Some(PathBuf::from("/work")),
             home: Some("/home/u".to_owned()),

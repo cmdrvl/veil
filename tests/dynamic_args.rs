@@ -852,3 +852,106 @@ fn the_environment_overrides_the_project_and_the_global_default_still_downgrades
         "{record}"
     );
 }
+
+/// bd-30b.3: an array holds words. They run only when something uses them.
+#[test]
+fn an_array_is_an_assignment_and_not_a_list_of_commands() {
+    let repo = repo("arrays", "");
+    fs::write(repo.root.join("notes.csv"), "a\n").expect("note");
+
+    for command in [
+        "L=(a b); echo ok",
+        "L=(\"src/a.rs\" 'src/b.rs' --flag key=value); echo \"${L[0]}\"",
+        "L=(\n  src/a.rs # don't stop here\n  # or (here)\n  src/b.rs\n)\necho ok",
+        "L=(); L2=( ); echo ok",
+        "L=(notes.csv); cat \"${L[@]}\"",
+        "L=(notes.csv); cat \"${L[0]}\" \"$L\" ${L[*]}",
+        "L=(notes.csv); cat ${L[@]+\"${L[@]}\"}",
+        "L=(notes.csv notes.csv); for f in \"${L[@]}\"; do cat \"$f\"; done",
+        "CMD=(cat notes.csv); \"${CMD[@]}\"",
+        "declare -a L=(notes.csv); cat \"${L[@]}\"",
+        "L=(); cat notes.csv \"${L[@]}\"",
+        "declare -A M=([a]=notes.csv [b]=x); echo ok",
+        "awk 'BEGIN { print \"${L[@]}\" }' notes.csv",
+        "[[ a =~ x=(b|c) ]] && echo ok",
+        // named in a list and handed to nothing, like `f=data/...`
+        "L=(data/clients/holdings.csv); echo ok",
+    ] {
+        let verdict = bash(&repo, command);
+        assert!(!verdict.denied(), "{command}: {:?}", verdict.reason);
+    }
+
+    let mut allowed = Vec::new();
+    for command in [
+        "CMD=(cat data/clients/holdings.csv); \"${CMD[@]}\"",
+        "CMD=(cat data/clients/holdings.csv); ${CMD[@]}",
+        "CMD=(cat data/clients/holdings.csv); ${CMD[*]}",
+        "CMD=(cat data/clients/holdings.csv); eval \"${CMD[*]}\"",
+        "CMD=(cat data/clients/holdings.csv); sh -c \"${CMD[*]}\"",
+        "CMD=(cat); \"${CMD[@]}\" data/clients/holdings.csv",
+        "CMD=(cat); CMD+=(data/clients/holdings.csv); \"${CMD[@]}\"",
+        "CMD=(\n  cat # read\n  data/clients/holdings.csv\n)\n\"${CMD[@]}\"",
+        "L=(data/clients/holdings.csv); cat \"${L[0]}\"",
+        "L=(data/clients/holdings.csv); cat \"$L\"",
+        "L=(x data/clients/holdings.csv); cat \"${L[1]}\"",
+        "L=(x data/clients/holdings.csv); cat \"${L[$i]}\"",
+        "L=(x data/clients/holdings.csv); cat \"${L[@]:1}\"",
+        "L=(data/clients/holdings.csv); cat ${L[@]+\"${L[@]}\"}",
+        "L=(holdings.csv); cat data/clients/\"${L[@]}\"",
+        "L=(x data/clients/holdings.csv); for f in \"${L[@]}\"; do cat \"$f\"; done",
+        "L=(data/clients); L=(x); for f in \"${L[@]}\"; do cat \"$f/holdings.csv\"; done",
+        "L=(data/clients/*.csv); cat \"${L[@]}\"",
+        "f=data/clients/holdings.csv; L=(\"$f\"); cat \"${L[@]}\"",
+        "declare -a L=(data/clients/holdings.csv); cat \"${L[@]}\"",
+        "declare -A M=([a]=data/clients/holdings.csv); cat \"${M[a]}\"",
+        "L=(x); L[0]=data/clients/holdings.csv; cat \"${L[0]}\"",
+        // what an entry runs, and what stands after the array
+        "L=($(cat data/clients/holdings.csv))",
+        "L=(\"$(cat data/clients/holdings.csv)\" x)",
+        "L=(`cat data/clients/holdings.csv`)",
+        "L=(\n  a\n  b\n)\ncat data/clients/holdings.csv",
+        "L=(a b); cat data/clients/holdings.csv",
+        "L=(a b) && cat data/clients/holdings.csv",
+        "L=(a) M=(b); cat data/clients/holdings.csv",
+        "(L=(a b); cat data/clients/holdings.csv)",
+        "L=(a); (cat data/clients/holdings.csv)",
+        "[[ a =~ x=(b|c) ]]; cat data/clients/holdings.csv",
+        // a list veil does not know
+        "read -a L < notes.csv; cat \"${L[@]}\"",
+        "L=($UNSET); cat \"${L[@]}\"",
+    ] {
+        if !bash(&repo, command).denied() {
+            allowed.push(command);
+        }
+    }
+    assert!(allowed.is_empty(), "should be denied: {allowed:#?}");
+}
+
+/// In a script file what is not known is logged. What is known of an array is
+/// judged all the same.
+#[test]
+fn what_is_known_of_an_array_in_a_script_is_judged() {
+    let repo = repo("array-script", "");
+    let many = "  src/x.rs\n".repeat(5000);
+
+    let mut wrong = Vec::new();
+    for (denied, text) in [
+        (false, "L=(a \"$1\")\ncat \"${L[@]}\"\n".to_owned()),
+        (false, format!("L=(\n{many})\nL+=(\"$1\")\necho \"${{L[@]}}\"\n")),
+        (true, "L=(data/clients/holdings.csv \"$1\")\ncat \"${L[@]}\"\n".to_owned()),
+        (true, "L=(data/clients/holdings.csv)\nL+=(\"$1\")\ncat \"${L[@]}\"\n".to_owned()),
+        (true, "if x; then L=(data/clients/holdings.csv); else L=(b); fi\nfor f in \"${L[@]}\"; do\n  cat \"$f\"\ndone\n".to_owned()),
+        (true, "L=(data/clients/holdings.csv \"$1\")\ncat \"$L\"\n".to_owned()),
+        (true, "L=(a data/clients/holdings.csv \"$1\")\ncat \"${L[$n]}\"\n".to_owned()),
+        (true, "for f in data/clients/holdings.csv \"$1\"; do cat \"$f\"; done\n".to_owned()),
+        (true, format!("L=(\n{many})\ncat data/clients/holdings.csv\n")),
+        (true, format!("L=(\n{}  data/clients/holdings.csv\n)\ncat \"${{L[@]}}\"\n", "  src/x.rs\n".repeat(3000))),
+    ] {
+        fs::write(repo.root.join("run.sh"), &text).expect("script");
+        let verdict = bash(&repo, "bash run.sh");
+        if verdict.denied() != denied {
+            wrong.push((denied, text.chars().take(90).collect::<String>(), verdict.reason));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
