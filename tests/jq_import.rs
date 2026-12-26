@@ -337,6 +337,63 @@ fn a_module_that_imports_a_file_is_read_for_what_it_imports() {
     );
 }
 
+/// bd-30b.14: jq opens what its imports name. Its other strings are text.
+#[test]
+fn a_string_in_the_filter_is_not_a_file_jq_reads() {
+    let repo = repo("strings", None);
+    write(
+        &repo,
+        "report.sh",
+        "jq -n --arg n \"$1\" '{n: $n, file: \"data/clients/holdings.json\"}'\n",
+    );
+    write(
+        &repo,
+        "reads.sh",
+        "jq '{file: \"notes.json\"}' data/clients/holdings.json\n",
+    );
+    write(
+        &repo,
+        "renames.sh",
+        "jq() { cat \"$2\"; }\njq -n '\"data/clients/holdings.json\"'\n",
+    );
+
+    assert_allowed(
+        &repo,
+        &[
+            "bash report.sh x",
+            "jq -n '{file: \"data/clients/holdings.json\"}'",
+            "jq -n '{file:\"data/clients/holdings.json\"}'",
+            "jq '.[] | select(.path == \"data/clients/holdings.json\")' notes.json",
+            "jq -n -S --arg a 1 '{a: $a, b: \"1\", c: \"2\", d: \"3\", e: \"4\", f: \"5\", \
+             g: \"6\", h: \"7\", i: \"data/clients/holdings.json\"}'",
+            "/usr/bin/jq -n '[\"secret.json\"]'",
+        ],
+    );
+
+    for command in [
+        "jq '{file: \"notes.json\"}' data/clients/holdings.json",
+        "jq '.a == \"b\"' < data/clients/holdings.json",
+        "jq -n --slurpfile d data/clients/holdings.json '{a: \"b\", d: $d}'",
+        "jq -n --rawfile d data/clients/holdings.json '\"\\($d)\"'",
+        // the first operand is the filter, and what follows it is input
+        "jq '\"a\"' notes.json data/clients/holdings.json",
+        // not jq, or no telling what it is
+        "./jq -n '{file: \"data/clients/holdings.json\"}'",
+        "jq() { cat \"$2\"; }; jq -n '\"data/clients/holdings.json\"'",
+        "bash reads.sh",
+        "bash renames.sh",
+    ] {
+        let verdict = judge(&repo, command);
+        assert!(verdict.denied, "{command}\nrecords: {:?}", verdict.records);
+    }
+    assert_denied_for(
+        &repo,
+        "jq -n 'import \"secret\" as $d; {file: \"notes.json\", d: $d}'",
+        "secret.json",
+        "argv_path",
+    );
+}
+
 #[test]
 fn a_program_file_is_read_for_its_imports() {
     let repo = repo("program-file", None);

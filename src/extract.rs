@@ -860,9 +860,8 @@ fn argv_paths(
         written.insert(0, "--".to_owned());
     }
 
-    let patterns = &command.patterns;
-    let read = argv_path_words(cwd, program, &args, &handed, patterns, named, names_stand);
-    let written = argv_path_words(cwd, program, &written, &[], patterns, &[], false);
+    let read = argv_path_words(cwd, program, &args, &handed, command, named, names_stand);
+    let written = argv_path_words(cwd, program, &written, &[], command, &[], false);
     let words = read
         .into_iter()
         .map(|word| (word, false))
@@ -934,7 +933,7 @@ struct PathWord {
 /// `key=value` (curl's `file=@x.csv`), drops a leading `@` or `<`, and takes
 /// each quoted literal inside a longer word (`select * from 'x.csv'`,
 /// `open('x.csv')`). The script handed to a shell is skipped: the decomposer
-/// runs it as commands of its own. `patterns` are the words the shell expands.
+/// runs it as commands of its own. `args` and `handed` are words of `command`.
 /// `named` are added last, as certain paths.
 /// A web address `curl`, `wget` or `gh api` only fetches is not a path, where
 /// `names_stand` ([`egress::is_fetched_address`]).
@@ -943,7 +942,7 @@ fn argv_path_words(
     program: &str,
     args: &[String],
     handed: &[String],
-    patterns: &[String],
+    command: &SimpleCommand,
     named: &[String],
     names_stand: bool,
 ) -> Vec<PathWord> {
@@ -979,8 +978,15 @@ fn argv_path_words(
             expanded,
         });
     };
-    let is_pattern = |word: &str| patterns.iter().any(|pattern| pattern == word);
+    let is_pattern = |word: &str| command.patterns.iter().any(|pattern| pattern == word);
     let shell = wrappers::SHELLS.contains(&command_name(program));
+    // jq opens what the imports of its program name, which are in `named`, and
+    // no other string in it (bd-30b.14)
+    let jq_program = (jq::is_jq(command_name(program))
+        && config_writes::is_system_program(program)
+        && !command.lookup_changed)
+        .then(|| jq::command_line(handed).program)
+        .flatten();
     let mut options_ended = false;
 
     // a line with no program starts with its redirection: `{ date; } >x.csv`
@@ -1030,7 +1036,7 @@ fn argv_path_words(
         {
             add(tail, expanded);
         }
-        if word.contains(['\'', '"']) {
+        if word.contains(['\'', '"']) && jq_program.as_deref() != Some(word) {
             for literal in quoted_literals(word) {
                 // one with a blank is prose (`"done? see docs/x"`)
                 add(literal, !literal.contains(char::is_whitespace));

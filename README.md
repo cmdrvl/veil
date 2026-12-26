@@ -873,7 +873,8 @@ What is judged depends on the language:
   `-f`. A prelude veil cannot read (an unterminated string, an interpolated
   name, which jq rejects too) is refused like a word veil cannot resolve on the
   command line, and logged in a file. `jq` reads only the imports at the start of
-  a program, and so does veil.
+  a program, and so does veil. The other strings of a program given on the
+  command are text: `jq -n '{file: "data/x.csv"}'` reads no file.
 
 A denial names the script the path was found in, and an audit record for it has
 `origin: script`. A script that is itself under a protected path is denied for
