@@ -696,6 +696,13 @@ under another name, are not judged.
 veil does not decide which destinations are allowed, and keeps no list of them:
 see [Boundary With Outbound Screening](#boundary-with-outbound-screening).
 
+For a bare `aws` invocation with known arguments, veil treats the S3 URI of
+`s3 ls`, the key of `s3api head-object` and the prefix of
+`s3api list-objects-v2` as remote names. It still checks local inputs,
+including `file://` and `fileb://` options. Unknown options, shell expansions
+veil cannot resolve, and commands that fetch object bodies retain the
+ordinary path checks.
+
 veil also finds the file when the command hides it inside a longer word: curl's
 `-F name=@file;type=text/csv`, `--data-urlencode name@file`,
 `--cert file:password`, `gh release upload tag file#label`, and the `put`,

@@ -448,6 +448,66 @@ const GH_API: ValuelessOptions = ValuelessOptions {
     ],
 };
 
+/// The one remote operand in a recognized inventory request. AWS can load
+/// option values from files, so reject file URIs and unfamiliar options before
+/// excluding a word from local path extraction.
+pub(super) fn aws_inventory_operand(args: &[String]) -> Option<usize> {
+    let mut words = args.iter().enumerate();
+    let mut operation = Vec::new();
+    let mut remote = None;
+    let mut bucket = false;
+    while let Some((index, word)) = words.next() {
+        if word.contains(MAY_BE_REWRITTEN) || word.contains(['<', '>']) {
+            return None;
+        }
+        if let Some(option) = word.strip_prefix("--") {
+            if matches!(
+                option,
+                "no-cli-pager" | "recursive" | "summarize" | "human-readable"
+            ) {
+                continue;
+            }
+            let (name, at, value) = match option.split_once('=') {
+                Some((name, value)) => (name, index, value),
+                None => {
+                    let (at, value) = words.next()?;
+                    (option, at, value.as_str())
+                }
+            };
+            if value.is_empty()
+                || value.starts_with('-')
+                || value.contains(MAY_BE_REWRITTEN)
+                || value.contains(['<', '>'])
+                || value.starts_with("file://")
+                || value.starts_with("fileb://")
+            {
+                return None;
+            }
+            match name {
+                "profile" | "region" | "output" => {}
+                "bucket" if !bucket => bucket = true,
+                "key" | "prefix" if remote.is_none() => remote = Some((name, at)),
+                _ => return None,
+            }
+        } else if word.starts_with('-') {
+            return None;
+        } else if operation.len() < 2 {
+            operation.push(word.as_str());
+        } else if word.starts_with("s3://") && remote.is_none() {
+            remote = Some(("uri", index));
+        } else {
+            return None;
+        }
+    }
+    let (role, index) = remote?;
+    match (operation.as_slice(), role, bucket) {
+        (["s3", "ls"], "uri", false)
+        | (["s3api", "head-object"], "key", true)
+        | (["s3api", "list-objects-v2"], "prefix", true) => Some(index),
+        _ => None,
+    }
+}
+
 /// What may make the shell turn one written word into others: a glob, a brace
 /// list or something it computes.
 pub(super) const MAY_BE_REWRITTEN: &[char] = &[
@@ -829,6 +889,26 @@ mod tests {
 
     fn operands(program: &str, line: &str) -> Vec<String> {
         operand_paths(program, &words(line))
+    }
+
+    #[test]
+    fn inventory_ignores_only_the_remote_key_or_prefix() {
+        for (line, index) in [
+            ("s3 ls s3://b/x.csv", 2),
+            ("--profile p s3api head-object --bucket b --key=x.csv", 6),
+            ("s3api list-objects-v2 --prefix x.csv --bucket b", 3),
+        ] {
+            assert_eq!(aws_inventory_operand(&words(line)), Some(index));
+        }
+        for line in [
+            "s3 ls x.csv",
+            "s3api head-object --bucket b --key file://x.csv",
+            "s3api head-object --bucket b --key=x.csv --unknown",
+            "s3api get-object --bucket b --key x.csv -",
+            "s3 ls s3://b/x.csv --profile $p",
+        ] {
+            assert_eq!(aws_inventory_operand(&words(line)), None, "{line}");
+        }
     }
 
     #[test]

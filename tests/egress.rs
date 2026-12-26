@@ -270,6 +270,44 @@ fn a_transfer_script_names_what_it_sends() {
 }
 
 #[test]
+fn aws_inventory_keys_are_remote_but_local_inputs_still_count() {
+    let repo = repo("aws-inventory");
+    fs::write(
+        repo.root.join(".veil.toml"),
+        "[sensitivity]\nprotected = [\"data/**\", \"*.csv\", \"*.parquet\"]\n",
+    )
+    .unwrap();
+    for command in [
+        "aws s3 ls s3://bucket/data/clients/holdings.csv",
+        "aws --profile salt --region us-east-1 s3 ls 's3://bucket/part.parquet' --recursive --summarize",
+        "aws s3api head-object --bucket b --key source=treasury/dataset=curves/release_id=2026/license_class=public/part.parquet",
+        "aws s3api head-object --key=data/clients/holdings.csv --bucket=b --profile=salt",
+        "aws s3api list-objects-v2 --bucket b --prefix data/clients/holdings.csv",
+        "aws s3api get-bucket-notification-configuration --bucket b",
+        "aws ssm get-command-invocation --command-id abc --instance-id i-example --region us-east-1",
+        "key=data/clients/holdings.csv; aws s3api head-object --bucket b --key \"$key\"",
+    ] {
+        assert_allowed(&repo, command);
+    }
+    for command in [
+        "aws s3 ls data/clients/holdings.csv",
+        "aws s3 ls s3://bucket/data/clients/holdings.csv --unknown",
+        "aws s3 ls s3://bucket/data/clients/holdings.csv < data/clients/holdings.csv",
+        "aws s3api head-object --bucket b --key file://data/clients/holdings.csv",
+        "aws s3api head-object --bucket b --key=fileb://data/clients/holdings.csv",
+        "aws s3api head-object --bucket b --key x --cli-input-json file://data/clients/holdings.csv",
+        "aws s3api get-object --bucket b --key data/clients/holdings.csv -",
+        "aws s3 cp data/clients/holdings.csv s3://bucket/key",
+        "aws s3api put-object --bucket b --key k --body data/clients/holdings.csv",
+        "aws s3 ls s3://bucket/key && cat data/clients/holdings.csv",
+        "./aws s3 ls s3://bucket/data/clients/holdings.csv",
+        "aws s3api head-object --bucket b --key \"$unknown\"",
+    ] {
+        assert_denied(&repo, command);
+    }
+}
+
+#[test]
 fn getting_something_is_not_egress() {
     let repo = repo("download");
 

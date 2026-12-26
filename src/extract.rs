@@ -995,7 +995,17 @@ fn argv_path_words(
 
     // as written: what a word follows includes the redirections
     let written: Vec<&str> = args.iter().map(String::as_str).collect();
+    let remote = (names_stand
+        && program == "aws"
+        && command.computed.is_empty()
+        && command.patterns.is_empty()
+        && args == handed)
+        .then(|| egress::aws_inventory_operand(args))
+        .flatten();
     for (index, &word) in written.iter().enumerate() {
+        if remote == Some(index) {
+            continue;
+        }
         if is_redirection_word(word) {
             continue;
         }
