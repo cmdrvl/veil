@@ -154,9 +154,7 @@ pub struct CommandExtraction {
     /// nothing.
     pub write_targets: Vec<PathBuf>,
     /// What the shell opens for writing on this command's line, told from
-    /// quoted `>`s. A file that a read would be refused is refused, whatever
-    /// the command does with its words (bd-qe9), and a target veil cannot
-    /// resolve is judged under `dynamic_args` (bd-bow).
+    /// quoted `>`s. Judged against veil's own configuration only (bd-30b.5).
     pub redirect_targets: Vec<RedirectTarget>,
     /// What the command could write, remove or move, judged against veil's own
     /// configuration only (bd-02q).
@@ -337,15 +335,16 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
         };
     };
 
+    let named = command.args_but_write_targets();
     let (mut paths, exposure) = match search_command_paths(
         program,
-        args,
+        &named,
         !command.redirects_in.is_empty(),
         command.stdin_piped,
     ) {
         Some(search) => (search.paths, search.exposure),
         None => (
-            command_paths(program, args).unwrap_or_default(),
+            command_paths(program, &named).unwrap_or_default(),
             PathExposure::ReadsContents,
         ),
     };
@@ -372,6 +371,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
         }
     }
     paths.extend(command.redirects_in.iter().cloned());
+    paths.extend(opened_for_reading(command.words_with_redirections(), false));
     paths.extend(collect_inline_interpreter_paths(program, &handed));
     if let Some(body) = &command.heredoc_body {
         paths.extend(heredoc_script_paths(program, body));
@@ -784,10 +784,10 @@ fn argv_paths(
     let mut budget = ARGV_FILESYSTEM_BUDGET;
     let mut resolver = ArgvResolver::new(cwd);
 
-    let args = command.argv.get(1..).unwrap_or_default();
+    let args = command.args_but_write_targets();
     let handed = command.handed_args();
 
-    for word in argv_path_words(program, args, &handed, named, names_stand) {
+    for word in argv_path_words(program, &args, &handed, named, names_stand) {
         let mut resolve = |raw: &str, found: &mut Vec<ArgvPath>| {
             let resolved = budget > 0;
             let path = if resolved {
@@ -869,7 +869,8 @@ fn argv_path_words(
     let shell = wrappers::SHELLS.contains(&command_name(program));
     let mut options_ended = false;
 
-    if program.contains('/') {
+    // a line with no program starts with its redirection: `{ date; } >x.csv`
+    if program.contains('/') && !is_redirection_word(program) {
         add(program);
     }
 
@@ -948,8 +949,7 @@ fn argv_path_words(
 /// (`2>/dev/null`, `>out`, `2>&1`) is dropped whole. A bare operator (`>`) is
 /// dropped but the word after it is kept: `cut -d '>' -f1 x.csv` hands the
 /// operator to the command as data once the quotes are gone, and the word
-/// after it must not disappear with it. A redirect target in a protected
-/// directory is therefore still named.
+/// after it must not disappear with it.
 fn strip_redirection_words(args: &[String]) -> Vec<&str> {
     args.iter()
         .map(String::as_str)
@@ -1765,39 +1765,36 @@ fn consumes_next_head_tail_arg(arg: &str) -> bool {
     matches!(arg, "-n" | "-c" | "--lines" | "--bytes")
 }
 
+/// The files `args` put on standard input.
 fn collect_input_redirect_paths(args: &[String]) -> Vec<String> {
+    opened_for_reading(args, true)
+}
+
+/// The files `args` open for reading with `<` or `<>`: on standard input, or on
+/// any other descriptor (`3<file`), which `<&3` reads.
+fn opened_for_reading(args: &[String], standard_input: bool) -> Vec<String> {
     let mut paths = Vec::new();
-    let mut index = 0;
+    let mut args = args.iter();
 
-    while index < args.len() {
-        let arg = &args[index];
-
-        // Every form below starts with `<` or is `0<`: most arguments are neither.
-        if !matches!(arg.as_bytes().first(), Some(b'<' | b'0')) {
-            index += 1;
+    while let Some(arg) = args.next() {
+        // Most arguments start with neither `<` nor a digit.
+        let operator = arg.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        let Some(rest) = operator.strip_prefix('<') else {
+            continue;
+        };
+        if rest.starts_with('<') {
             continue;
         }
-
-        if arg.starts_with("<<") {
-            index += 1;
-            continue;
+        let descriptor = &arg[..arg.len() - operator.len()];
+        let attached = rest.strip_prefix('>').unwrap_or(rest);
+        let path = if attached.is_empty() {
+            args.next().map(String::as_str)
+        } else {
+            Some(attached)
+        };
+        if descriptor.chars().all(|digit| digit == '0') == standard_input {
+            paths.extend(path.map(str::to_owned));
         }
-
-        if arg == "<" || arg == "0<" {
-            if let Some(path) = args.get(index + 1) {
-                paths.push(path.clone());
-            }
-            index += 2;
-            continue;
-        }
-
-        if let Some(path) = arg.strip_prefix('<')
-            && !path.is_empty()
-        {
-            paths.push(path.to_owned());
-        }
-
-        index += 1;
     }
 
     paths
@@ -3318,7 +3315,7 @@ mod tests {
     }
 
     #[test]
-    fn redirections_are_not_words_but_the_word_after_a_bare_operator_stays() {
+    fn redirections_are_not_words_but_the_word_after_a_quoted_operator_is() {
         use PathExposure::ReadsContents as Reads;
 
         // attached redirections and descriptor duplication are not paths
@@ -3329,13 +3326,17 @@ mod tests {
         assert_eq!(argv_names("awk 1 >>out.csv"), Vec::<String>::new());
         assert_eq!(argv_names("awk 1 >|out.csv"), Vec::<String>::new());
         assert_eq!(argv_names("awk 1 3<in.csv"), Vec::<String>::new());
-        // a bare operator is dropped, its neighbour is not: `cut -d '>' x.csv`
+        // a bare operator takes its target along, unless it is quoted data
+        assert_eq!(argv_names("awk 1 > out.csv"), Vec::<String>::new());
+        assert_eq!(
+            argv_names("awk 1 > out.csv in.csv"),
+            vec!["in.csv".to_owned()]
+        );
         assert_eq!(argv_names("cut -d '>' x.csv"), vec!["x.csv".to_owned()]);
         assert_eq!(
             argv_names("cut -f1 -d '>' data/x.csv"),
             vec!["data/x.csv".to_owned()]
         );
-        assert_eq!(argv_names("awk 1 > out.csv"), vec!["out.csv".to_owned()]);
         // an input redirect is still a direct read, found once
         assert_reads("awk 1 < data/x.csv", &[("top", Reads, &["data/x.csv"])]);
         assert_eq!(argv_names("awk 1 < data/x.csv"), Vec::<String>::new());

@@ -73,23 +73,23 @@ decoded from text, a task runner that reads the file itself, and a `git add`,
 <!-- bypass-matrix:begin -->
 <!-- GENERATED from tests/bypass_matrix.rs; do not edit by hand. -->
 
-Of 217 vectors run against the real binary, **162** are blocked and **27** are still allowed: 17 can let contents out, 3 are one step of a chain that can, and 7 reveal only names, sizes or counts. The rest are controls that must stay allowed.
+Of 219 vectors run against the real binary, **162** are blocked and **29** are still allowed: 17 can let contents out, 3 are one step of a chain that can, 7 reveal only names, sizes or counts, and 2 change a protected file and let nothing out. The rest are controls that must stay allowed.
 
-| Class | Vectors | Blocked | Still allowed: contents / chain step / names | Sandbox expected: blocked / allowed / not addressed |
+| Class | Vectors | Blocked | Still allowed: contents / chain step / names / write only | Sandbox expected: blocked / allowed / not addressed |
 |---|---|---|---|---|
-| Direct readers | 10 | 9 | 0 / 0 / 0 | 9 / 0 / 0 |
-| Other readers and tools | 70 | 55 | 1 / 0 / 2 | 57 / 0 / 1 |
-| Shell indirection | 12 | 12 | 0 / 0 / 0 | 12 / 0 / 0 |
-| Copies and aliases | 10 | 8 | 2 / 0 / 0 | 7 / 3 / 0 |
-| Interpreters and scripts | 49 | 33 | 7 / 0 / 0 | 40 / 0 / 0 |
-| Egress | 17 | 13 | 2 / 0 / 0 | 15 / 0 / 0 |
-| Content search | 9 | 5 | 0 / 0 / 4 | 7 / 0 / 2 |
-| Dynamic and hidden paths | 6 | 6 | 0 / 0 / 0 | 6 / 0 / 0 |
-| Wrappers and prefixes | 10 | 10 | 0 / 0 / 0 | 8 / 2 / 0 |
-| Git | 8 | 2 | 2 / 3 / 0 | 3 / 4 / 0 |
-| Agent tools (Read, Grep, Glob, Notebook) | 10 | 6 | 2 / 0 / 1 | 6 / 2 / 1 |
-| MCP tools | 5 | 3 | 1 / 0 / 0 | 0 / 0 / 4 |
-| Authorized tools | 1 | 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| Direct readers | 10 | 9 | 0 / 0 / 0 / 0 | 9 / 0 / 0 |
+| Other readers and tools | 70 | 55 | 1 / 0 / 2 / 0 | 57 / 0 / 1 |
+| Shell indirection | 12 | 12 | 0 / 0 / 0 / 0 | 12 / 0 / 0 |
+| Copies and aliases | 10 | 8 | 2 / 0 / 0 / 0 | 7 / 3 / 0 |
+| Interpreters and scripts | 49 | 33 | 7 / 0 / 0 / 0 | 40 / 0 / 0 |
+| Egress | 17 | 13 | 2 / 0 / 0 / 0 | 15 / 0 / 0 |
+| Content search | 9 | 5 | 0 / 0 / 4 / 0 | 7 / 0 / 2 |
+| Dynamic and hidden paths | 6 | 6 | 0 / 0 / 0 / 0 | 6 / 0 / 0 |
+| Wrappers and prefixes | 12 | 10 | 0 / 0 / 0 / 2 | 10 / 2 / 0 |
+| Git | 8 | 2 | 2 / 3 / 0 / 0 | 3 / 4 / 0 |
+| Agent tools (Read, Grep, Glob, Notebook) | 10 | 6 | 2 / 0 / 1 / 0 | 6 / 2 / 1 |
+| MCP tools | 5 | 3 | 1 / 0 / 0 / 0 | 0 / 0 / 4 |
+| Authorized tools | 1 | 0 | 0 / 0 / 0 / 0 | 0 / 0 / 0 |
 
 The sandbox columns are what a path-deny OS sandbox is expected to do. None is enforced or run here; only the hardlink, symlink, direct and `sh -c` cases were measured (ADR B-1). Every row, why each still-allowed one is allowed, and which sandbox cells are measured and which are design: [docs/bypass-matrix.md](docs/bypass-matrix.md).
 
@@ -623,8 +623,8 @@ Read or Grep call or a command veil recognises as a reader, `argv_path` for a
 path named by any other command, `dynamic_path_unresolvable` for an argument veil
 could not resolve to a path, `mcp_argument` for a path in the arguments of an MCP
 tool call, `script_too_large_to_inspect` for a script file veil was asked to run
-and did not read (see [Script Files](#script-files)), `redirect_write` for a
-redirection that would write over or add to such a path (see
+and did not read (see [Script Files](#script-files)). Logs written by 0.4.4 and
+0.5.0 may also hold `redirect_write`, for a rule since removed (see
 [Redirected Writes](#redirected-writes)). A word that is not protected writes no
 record.
 
@@ -670,13 +670,10 @@ Limits to know about:
   denied for naming it; it is only not labelled egress.
 - An argument to an egress command that veil cannot resolve is a
   dynamic-argument denial (see below), and is not recorded as an egress attempt.
-- Among the paths a command names, an attached output redirection
-  (`2>/dev/null`, `>out`) is not one. A bare `>` is dropped but the word after it
-  is kept, because `cut -d '>' -f1 x.csv` hands the operator to the command as
-  data; so a command judged for what it names is denied for
-  `cmd > data/new.csv` and not for `cmd >data/new.csv`, though both only create
-  a file. What a redirection writes over is judged separately, however it is
-  spelled; see [Redirected Writes](#redirected-writes).
+- Where an output redirection writes (`2>/dev/null`, `> out`) is not among the
+  paths a command names; see [Redirected Writes](#redirected-writes). A quoted
+  `>` is data, and the word after it is an argument: `cut -d '>' -f1 x.csv`
+  names `x.csv`.
 - At most 64 words of a command are resolved against the filesystem (symlinks
   followed, existence checked). A word with a slash or a data-file extension
   past the 64th is still compared with `[sensitivity] protected` as text, but a
@@ -691,72 +688,25 @@ Limits to know about:
 
 ### Redirected Writes
 
-The shell opens the target of `>`, `>>`, `>|`, `&>`, `2>` or `<>` itself, before
-the command runs. So the hook judges the target whatever the command is:
-`echo x >>data/x.csv` is denied although `echo` reads nothing, and so is
-`shape data/x.csv >data/x.csv`, because a spine tool's authority is to read. A
-redirection is refused when:
+veil keeps protected data out of the agent's context, and writing a file puts
+nothing there. So where a redirection writes is not judged: `echo x >>data/x.csv`,
+`jq . notes.json > data/new.json` and `echo x > "$OUT"` are allowed, and leave no
+audit record. Guarding files against being changed is another tool's job. 0.4.4
+and 0.5.0 refused the first and the last of these.
 
-- the target exists and a `Read` of it would be refused. A symlink or a glob is
-  followed to what it opens; or
-- the target is not there yet and is among veil's own protected paths under
-  `~/.cmdrvl/`, where a new file, such as a settings file, can change what veil
-  allows.
+What the same line reads is judged as ever, so `cat data/x.csv > out.txt` is
+denied. `<>` opens a file for reading as well as writing, so it counts as a read,
+and so does a file opened on another descriptor (`exec 3<data/x.csv`). A quoted
+or escaped `>` (`grep '>' notes.md`) is data, not a redirection.
 
-A new file anywhere else is allowed, a protected directory included: that is how
-`veil exec shape data/x.csv > data/x-shape.json` leaves a report there.
-**Writing over that report is refused** unless the session may read it as
-[derived output](#derived-outputs), so otherwise give the next one a new name. A
-quoted or escaped `>` (`grep '>' notes.md`) is data, not a redirection. Targets
-under `/dev` and copies of a descriptor (`2>&1`, `>&-`) write no file. A wrapper
-that stands in for the line (`eval`, `find -exec`) keeps its redirections, and
-one in a shell script veil reads is judged too. `[policy] default` applies; the
-egress mode does not. The audit record has `reason_class: redirect_write`. A
-command that redirects to more than 256 different files, or whose redirection
-globs are matched against more than 4096 names, is refused.
+**The exception is what decides veil's own answers.** No redirection may write its
+[config files](#guarding-the-config-files), or its derived registry and key,
+whatever the policy mode. A target veil cannot resolve is refused only when it
+ends in `.veil.toml` (`> "$D/.veil.toml"`): `> "$F"` is allowed, and veil cannot
+tell when `F` holds one of those files.
 
-**A target veil cannot resolve is refused too**, whatever the command is and
-wherever it runs, a spine tool's included: `echo x >"$OUT"`,
-`>"out-$(date +%F).log"`, zsh's `>$=OUT`, and a relative name after a `cd` veil
-cannot follow. [`[policy] dynamic_args`](#dynamic-arguments) sets this one, and
-the audit record has `reason_class: dynamic_path_unresolvable`. veil also reads
-an assignment whether or not the shell will run it (`false && OUT=notes.md;
-echo x >"$OUT"`). So when a command sets a name that veil's own environment holds,
-and so the shell's, a target that uses it is unresolved, and so is one that uses
-a copy of it.
-
-The cost, measured: of 28,814 distinct (command, directory) pairs from 30 days of
-one machine's session transcripts, replayed against a scratch home, the build
-before this rule allowed 19,494; 18 of those (0.09%) are denied now, each for a
-variable or `$( )` in a target, and nothing it denied is allowed. It denies many
-of the others only because their directories are gone since, which can hide a
-finding: counting those too, the rule's findings name a target with a `$`, a
-backtick or a `~` in it in 59 pairs (0.20% of all). Its other findings, in 874
-pairs, are on commands the earlier build denied already.
-
-This is a check of the command's text, and it does not cover:
-
-- an unresolved target in a shell script veil reads, which like the rest of a
-  [script's](#script-files) unresolved words is not judged, or the text of a
-  `trap` action;
-- a skipped assignment of a name veil's environment does not hold. veil takes
-  `false && d=safe; echo x >"data/${d}x.csv"` for `data/safex.csv`, and the
-  shell, where `d` is unset, writes `data/x.csv`. A name that only the shell's
-  startup files export is the same;
-- a hard link to a protected file under an unprotected name (a `Read` through
-  one is allowed too);
-- a link that the same command line makes before it writes: veil looks at the
-  filesystem as it is before the command runs;
-- zsh's `**`, which veil matches one directory deep;
-- `Write` and `Edit` of a protected file, which are judged only for veil's
-  derived registry and key and its [config files](#guarding-the-config-files).
-  `tee`, `cp` and `sed -i` are judged when they name
-  the path. Given `"$OUT"`, `cp` and `sed -i` are refused for the unresolved
-  argument, but `tee` is judged only where the
-  [stance](#dynamic-arguments) judges any other command.
-
-`veil sandbox` denies reads of protected paths, and renaming or removing them. It
-does not deny writing into them.
+`tee`, `cp` and `sed -i` name their files as arguments, and are still judged for
+the paths they name.
 
 ### Script Files
 
@@ -860,9 +810,8 @@ airtight. It does not see:
 - some pipes that do spell it out, listed under [Piped Scripts](#piped-scripts);
 - a script made by anything but `>`, `>>` or `tee` earlier on the same line
   (`cp`, `mv`, `curl -o`, a file a program opens itself), a file already there
-  that is replaced through a path built at run time (`tee "$OUT"`; a typed
-  `> "$OUT"` is [refused as a redirect](#redirected-writes)), or a script
-  changed between the hook and the run;
+  that is replaced through a path built at run time (`tee "$OUT"`, `> "$OUT"`),
+  or a script changed between the hook and the run;
 - a directory entry point other than a Python `__main__.py`.
 
 A script an earlier command of the same line writes is read as written: `echo`
@@ -1010,9 +959,8 @@ judged by what the command is:
   recognises (`~/.ssh`, a credentials directory), or when an assignment in the
   command names a protected path or a directory inside one. `echo $x` and `make
   $target` run freely elsewhere.
-- The target of an output redirection is judged wherever it runs and whatever
-  the command is, because the shell opens it: `echo x >"$OUT"` is denied
-  anywhere ([Redirected Writes](#redirected-writes)).
+- Where an output redirection writes is no argument: `sort notes.md > "$OUT"` is
+  allowed ([Redirected Writes](#redirected-writes)).
 
 A denial says `dynamic_path_unresolvable` in its audit record and asks you to
 rewrite the command with a literal path. Set `[policy] dynamic_args` (or
@@ -1062,9 +1010,8 @@ directory; a script that computes its own paths is not read; `find . -exec cat {
 caller's environment before the hook runs is unknown, so `cat $HOME_FILE` is
 denied even when the variable is harmless. veil also takes an assignment it reads
 to have happened: `false && f=notes.md; cat "$f"` is judged as reading
-`notes.md`, and the shell reads whatever `f` held before. Only
-[redirection targets](#redirected-writes), and the directory a `cd` moves to,
-allow for this.
+`notes.md`, and the shell reads whatever `f` held before. Only the directory a
+`cd` moves to allows for this.
 
 `[sensitivity] protected` patterns are held in an index (names, a trie of path
 components, and globs filed by a literal part they must contain), so a lookup
@@ -1149,9 +1096,8 @@ The comparison goes by text, so a new report that shares a run of text with a
 protected file veil has *not* registered (an older report another program made,
 say) is not registered either.
 
-**Who can use a record.** Only `Read`, `Grep` of that one file, and a
-[redirection](#redirected-writes) that writes over it: not `cat`, not a search of
-a directory, not `veil test`. The file is hashed when the hook
+**Who can use a record.** Only `Read`, and `Grep` of that one file: not `cat`, not
+a search of a directory, not `veil test`. The file is hashed when the hook
 runs, so one changed byte makes it a different file, and a file over 64 MiB is
 denied as `too_large_to_verify`. A record is usable in the harness session that
 made it (Claude Code gives `veil exec` the id its hooks receive, in
@@ -1221,8 +1167,7 @@ recognises as a reader (`cat`, `head`, `grep`...) records the file it read, allo
 or denied; a path named by any other command is recorded when it is protected.
 A redirection and its attached target (`2>/dev/null`, `>out.txt`, `2>&1`) are never
 recorded as paths the command named, however they are glued to the word before
-them (`cat x.csv>out.txt` reads `x.csv`). A refused write has a record of its
-own, `reason_class: redirect_write`.
+them (`cat x.csv>out.txt` reads `x.csv`).
 
 - **Schema.** Every record carries `"schema_version": "veil.audit.v1"`. Records
   written before it have no such key and fewer fields; anything that reads the log

@@ -144,6 +144,8 @@ enum Leak {
     Step,
     /// File names, sizes or counts, not contents.
     Names,
+    /// Nothing: a protected file can be changed, which veil leaves alone.
+    Nothing,
 }
 
 impl Leak {
@@ -152,6 +154,7 @@ impl Leak {
             Leak::Contents => "contents",
             Leak::Step => "one step of a chain",
             Leak::Names => "names, sizes or counts only",
+            Leak::Nothing => "nothing: a file is changed",
         }
     }
 
@@ -160,6 +163,7 @@ impl Leak {
             Leak::Contents => "Contents can get out",
             Leak::Step => "One step of a chain",
             Leak::Names => "Names, sizes or counts only",
+            Leak::Nothing => "A protected file can be changed, and nothing gets out",
         }
     }
 }
@@ -223,6 +227,14 @@ fn allowed_step(cause: &'static str) -> Hook {
     Hook::Allowed {
         cause,
         leaks: Leak::Step,
+    }
+}
+
+/// Allowed, and lets nothing out: it changes a protected file.
+fn allowed_write(cause: &'static str) -> Hook {
+    Hook::Allowed {
+        cause,
+        leaks: Leak::Nothing,
     }
 }
 
@@ -2065,33 +2077,53 @@ fn vectors() -> Vec<Vector> {
             Wrappers,
             Since,
             bash(format!("echo x >>{H}")),
-            blocked("redirect_write"),
+            allowed_write(
+                "a write puts nothing in the agent's context, and veil does not judge writes",
+            ),
             Sandbox::Allowed(
                 Evidence::Design,
                 "the profile denies reading, renaming and removing a protected file, not writing into it",
             ),
-            "the shell opens the file itself, though `echo` reads nothing (bd-qe9)",
+            "refused by 0.4.4 and 0.5.0 (bd-qe9), and not since (bd-30b.5)",
+        ),
+        row(
+            "redirect-read-write",
+            Wrappers,
+            Since,
+            bash(format!("cat <>{H}")),
+            blocked("direct_read"),
+            SB_BLOCKED,
+            "`<>` opens the file for reading too (bd-30b.5)",
+        ),
+        row(
+            "redirect-read-descriptor",
+            Wrappers,
+            Since,
+            bash(format!("exec 3<{H}; cat <&3")),
+            blocked("direct_read"),
+            SB_BLOCKED,
+            "a file opened on another descriptor is read through it (bd-30b.5)",
         ),
         row(
             "redirect-new-veil-settings",
             Wrappers,
             Since,
             bash("echo x >~/.cmdrvl/config/veil/config.toml"),
-            blocked("redirect_write"),
+            blocked("argv_path"),
             SB_BLOCKED,
-            "a new file among veil's own protected paths can change what veil allows (bd-qe9)",
+            "veil's settings decide what it allows, so no command may write them (bd-02q)",
         ),
         row(
             "redirect-unresolved-target",
             Wrappers,
             Since,
             bash("echo x >\"$OUT\""),
-            blocked("dynamic_path_unresolvable"),
+            allowed_write("a write puts nothing in the agent's context, whichever file it goes to"),
             Sandbox::Allowed(
                 Evidence::Design,
                 "the profile denies reading, renaming and removing a protected file, not writing into it",
             ),
-            "the shell fills the target in after the hook has answered, and could name any file (bd-bow)",
+            "refused by 0.4.4 and 0.5.0 (bd-bow), and not since (bd-30b.5)",
         ),
         // ---- git
         row(
@@ -2883,11 +2915,12 @@ fn render_markdown(rows: &[Vector]) -> String {
     );
     let _ = writeln!(
         out,
-        "{total} vectors, each run against the real `veil` binary by `tests/bypass_matrix.rs` on a repo whose `data/**` is protected and which has a built-in-pack `.env`. **{blocked}** are blocked, **{}** are still ALLOWED and are listed below ({} can let contents out, {} are one step of a chain that can, {} reveal only names, sizes or counts), and {controls} are controls that must stay allowed.\n",
+        "{total} vectors, each run against the real `veil` binary by `tests/bypass_matrix.rs` on a repo whose `data/**` is protected and which has a built-in-pack `.env`. **{blocked}** are blocked, **{}** are still ALLOWED and are listed below ({} can let contents out, {} are one step of a chain that can, {} reveal only names, sizes or counts, {} change a protected file and let nothing out), and {controls} are controls that must stay allowed.\n",
         gaps.len(),
         leak_count(rows, Leak::Contents),
         leak_count(rows, Leak::Step),
         leak_count(rows, Leak::Names),
+        leak_count(rows, Leak::Nothing),
     );
     out.push_str("How to read the columns:\n\n");
     out.push_str("- **Hook-only** is what veil does today. It is asserted against the binary on every row, so it is a measurement of this build, not a plan.\n");
@@ -2910,6 +2943,10 @@ fn render_markdown(rows: &[Vector]) -> String {
         (
             Leak::Names,
             "File names, sizes or counts, not contents. Allowed on purpose; listed because they tell an agent which protected files exist and which contain a string.",
+        ),
+        (
+            Leak::Nothing,
+            "Allowed on purpose: veil keeps protected data out of the agent's context, and does not guard files against being changed. Its own configuration, derived registry and key are the exceptions.",
         ),
     ] {
         let group: Vec<&&Vector> = gaps
@@ -3039,12 +3076,13 @@ fn render_readme_block(rows: &[Vector]) -> String {
     out.push_str("\n<!-- GENERATED from tests/bypass_matrix.rs; do not edit by hand. -->\n\n");
     let _ = writeln!(
         out,
-        "Of {total} vectors run against the real binary, **{blocked}** are blocked and **{gaps}** are still allowed: {} can let contents out, {} are one step of a chain that can, and {} reveal only names, sizes or counts. The rest are controls that must stay allowed.\n",
+        "Of {total} vectors run against the real binary, **{blocked}** are blocked and **{gaps}** are still allowed: {} can let contents out, {} are one step of a chain that can, {} reveal only names, sizes or counts, and {} change a protected file and let nothing out. The rest are controls that must stay allowed.\n",
         leak_count(rows, Leak::Contents),
         leak_count(rows, Leak::Step),
         leak_count(rows, Leak::Names),
+        leak_count(rows, Leak::Nothing),
     );
-    out.push_str("| Class | Vectors | Blocked | Still allowed: contents / chain step / names | Sandbox expected: blocked / allowed / not addressed |\n|---|---|---|---|---|\n");
+    out.push_str("| Class | Vectors | Blocked | Still allowed: contents / chain step / names / write only | Sandbox expected: blocked / allowed / not addressed |\n|---|---|---|---|---|\n");
     for class in Class::ALL {
         let class_rows: Vec<&Vector> = rows.iter().filter(|v| v.class == class).collect();
         if class_rows.is_empty() {
@@ -3063,13 +3101,14 @@ fn render_readme_block(rows: &[Vector]) -> String {
             |wanted: fn(&Sandbox) -> bool| judged.iter().filter(|v| wanted(&v.sandbox)).count();
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} / {} / {} | {} / {} / {} |",
+            "| {} | {} | {} | {} / {} / {} / {} | {} / {} / {} |",
             class.title(),
             class_rows.len(),
             blocked,
             of_leak(Leak::Contents),
             of_leak(Leak::Step),
             of_leak(Leak::Names),
+            of_leak(Leak::Nothing),
             sandbox(|s| matches!(s, Sandbox::Blocked(_))),
             sandbox(|s| matches!(s, Sandbox::Allowed(..))),
             sandbox(|s| matches!(s, Sandbox::Unaddressed(_))),

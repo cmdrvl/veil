@@ -115,11 +115,10 @@ fn warn_mode_would_deny(decision: &Decision) -> bool {
         })
 }
 
-/// How a path came to be judged (bd-29r, bd-2mi, bd-1wa, bd-1bk, bd-qe9):
-/// read by something veil recognises as a reader, named in the words of some
-/// other command, not a path veil could work out at all, handed to an MCP tool
-/// in its arguments, a script veil was asked to run and could not read, or
-/// written over or added to by a redirection.
+/// How a path came to be judged (bd-29r, bd-2mi, bd-1wa, bd-1bk): read by
+/// something veil recognises as a reader, named in the words of some other
+/// command, not a path veil could work out at all, handed to an MCP tool in its
+/// arguments, or a script veil was asked to run and could not read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReasonClass {
     DirectRead,
@@ -127,7 +126,6 @@ enum ReasonClass {
     DynamicPath,
     McpArgument,
     ScriptTooLarge,
-    RedirectWrite,
     UnsupportedTool,
 }
 
@@ -139,7 +137,6 @@ impl ReasonClass {
             Self::DynamicPath => "dynamic_path_unresolvable",
             Self::McpArgument => "mcp_argument",
             Self::ScriptTooLarge => "script_too_large_to_inspect",
-            Self::RedirectWrite => "redirect_write",
             Self::UnsupportedTool => "unsupported_tool",
         }
     }
@@ -355,18 +352,14 @@ fn execute_hook_mode(
 }
 
 /// A Read or Grep of a file that would be refused is allowed when the file's
-/// bytes are a registered derived output (bd-3qw), and so is a redirect that
-/// writes over such a file, which a session that may read it may replace
-/// (bd-qe9). Only the live hook asks: `veil test` and audit replay judge the
-/// path and say nothing of the registry. Nothing else a command does with a
-/// file is looked up, since it can do more with the file than show it.
+/// bytes are a registered derived output (bd-3qw). Only the live hook asks:
+/// `veil test` and audit replay judge the path and say nothing of the registry.
+/// Nothing a command does with a file is looked up, since it can do more with
+/// the file than show it.
 fn apply_derived_registry(hook_input: &HookInput, outcomes: &mut [CandidateOutcome]) {
-    let reads = matches!(hook_input.tool, ToolKind::Read | ToolKind::Grep);
-    let may_lift = |outcome: &CandidateOutcome| {
-        would_deny(&outcome.decision)
-            && (reads || outcome.reason_class == ReasonClass::RedirectWrite)
-    };
-    if !outcomes.iter().any(may_lift) {
+    let may_lift = |outcome: &CandidateOutcome| would_deny(&outcome.decision);
+    if !matches!(hook_input.tool, ToolKind::Read | ToolKind::Grep) || !outcomes.iter().any(may_lift)
+    {
         return;
     }
     let (Some(registry), Some(state)) = (
@@ -637,7 +630,6 @@ fn evaluate_commands(
     // matchers is linear in the number of configured patterns.
     let matchers = PolicyMatchers::new(config);
     let context = ProtectedContext::new(&hook_input.cwd, registry, &matchers);
-    let mut redirect_budget = evaluator::RedirectBudget::default();
     // built for the first command that could write anything
     let mut policy_files: Option<policy_guard::PolicyFiles> = None;
     let mut outcomes = Vec::new();
@@ -671,41 +663,6 @@ fn evaluate_commands(
                 egress: false,
             })
         }));
-
-        // The shell opens what a command redirects to before the command runs,
-        // so this too is judged whatever the command is (bd-qe9). Writing a
-        // file sends it nowhere, so the egress policy does not come into it.
-        let mut unresolved_target = None;
-        for target in &command.redirect_targets {
-            let file = match target {
-                RedirectTarget::File(file) => file,
-                // one refusal says it for every such target on the command
-                RedirectTarget::Unresolved(written) => {
-                    unresolved_target.get_or_insert(written);
-                    continue;
-                }
-            };
-            let refused = evaluator::evaluate_redirect_write(
-                file,
-                hook_input.tool,
-                config,
-                registry,
-                &matchers,
-                &mut redirect_budget,
-            );
-            outcomes.extend(
-                refused
-                    .into_iter()
-                    .map(|(path, decision)| CandidateOutcome {
-                        sensitivity: sensitivity_pack(registry, &matchers, &path),
-                        path,
-                        decision,
-                        origin: command.origin,
-                        reason_class: ReasonClass::RedirectWrite,
-                        egress: false,
-                    }),
-            );
-        }
 
         // Where the command changes how names are found, a tool's name may run
         // anything, so it is judged like any other program (bd-jn6).
@@ -789,12 +746,9 @@ fn evaluate_commands(
         // A path that was already denied needs no second reason. An authorized
         // spine tool takes a protected path and prints metadata, so an
         // argument it is given needs no resolving either.
-        // A refused redirect does not count: `warn` and `log` only report it,
-        // and the derived registry may still lift it, after which the words
-        // would have gone unjudged.
-        let already_denied = outcomes[first_outcome..].iter().any(|outcome| {
-            outcome.reason_class != ReasonClass::RedirectWrite && would_deny(&outcome.decision)
-        });
+        let already_denied = outcomes[first_outcome..]
+            .iter()
+            .any(|outcome| would_deny(&outcome.decision));
         if command.has_dynamic_args()
             && !already_denied
             && spine_invocation.is_none()
@@ -807,21 +761,13 @@ fn evaluate_commands(
             explain_withheld_authority(&mut outcomes[first_outcome..], tool);
         }
 
-        // Added after the words were judged, so that neither stands in for the
-        // other, and for a spine tool too: the shell opens the file, not the
-        // tool (bd-bow).
-        if let Some(written) = unresolved_target {
-            outcomes.extend(unresolved_target_outcome(config, command, written));
-        }
-
-        // Nor does any command change what veil refuses (bd-02q), whatever the
-        // policy mode: the mode is one of the things being guarded. A command
-        // already denied keeps that reason, but a refused redirect may still
-        // be lifted by the derived registry, so it does not stand in.
-        let denied = outcomes[first_outcome..].iter().any(|outcome| {
-            outcome.reason_class != ReasonClass::RedirectWrite
-                && outcome.decision.action == DecisionAction::Deny
-        });
+        // Writing a file is not veil's to judge (bd-30b.5), except that no
+        // command changes what veil refuses (bd-02q), whatever the policy mode:
+        // the mode is one of the things being guarded. A command already denied
+        // keeps that reason.
+        let denied = outcomes[first_outcome..]
+            .iter()
+            .any(|outcome| outcome.decision.action == DecisionAction::Deny);
         if !denied && (!command.config_writes.is_empty() || !command.redirect_targets.is_empty()) {
             let policy = policy_files
                 .get_or_insert_with(|| policy_guard::PolicyFiles::from_env(&hook_input.cwd));
@@ -876,9 +822,7 @@ fn script_is_protected(
 /// Says why a spine tool's command was refused what the tool is allowed.
 fn explain_withheld_authority(outcomes: &mut [CandidateOutcome], tool: &str) {
     for outcome in outcomes {
-        // no authority would have let the shell open a file
-        if outcome.reason_class != ReasonClass::RedirectWrite
-            && would_deny(&outcome.decision)
+        if would_deny(&outcome.decision)
             && let Some(remediation) = outcome.decision.remediation.as_mut()
         {
             remediation.push_str(&format!(
@@ -1072,33 +1016,6 @@ fn dynamic_outcome(
         reason_class: ReasonClass::DynamicPath,
         // An argument veil cannot resolve is not an attempt to send a
         // protected path, so it stays out of the egress class.
-        egress: false,
-    })
-}
-
-/// The outcome for a redirection whose target veil cannot resolve, which
-/// `written` shows as it was typed: `None` under `dynamic_args = "allow"`.
-/// Writing a file sends it nowhere, so `config` is the one without the egress
-/// policy.
-fn unresolved_target_outcome(
-    config: &config::Config,
-    command: &CommandExtraction,
-    written: &str,
-) -> Option<CandidateOutcome> {
-    let program = command
-        .argv
-        .first()
-        .map(|word| readable(command_basename(word)))
-        .unwrap_or_default();
-    let label = readable(written);
-    let what = format!("`{label}`");
-
-    Some(CandidateOutcome {
-        path: PathBuf::from(label),
-        decision: dynamic_args_decision(config, &program, &what, DynamicReason::RedirectTarget)?,
-        sensitivity: None,
-        origin: command.origin,
-        reason_class: ReasonClass::DynamicPath,
         egress: false,
     })
 }

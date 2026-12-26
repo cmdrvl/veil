@@ -397,13 +397,14 @@ fn a_write_older_rules_refuse_too_stays_refused_when_they_are_turned_down() {
     assert!(fixture.bash("mv ~/.cmdrvl moved").is_some());
 }
 
-/// The derived registry can lift a refused redirect. It cannot lift this.
+/// A redirection veil has nothing to say about does not hide this.
 #[test]
-fn a_refused_redirect_does_not_stand_in_for_the_guard() {
+fn another_redirect_on_the_line_does_not_hide_a_write_of_a_veil_config() {
     let fixture = Fixture::new();
-    for command in ["rm .veil.toml >data/ledger.csv", "rm .veil.toml >\"$OUT\""] {
-        assert!(fixture.bash(command).is_some(), "`{command}` was allowed");
-    }
+    assert_none(
+        &fixture.not_refused(&["rm .veil.toml >data/ledger.csv", "rm .veil.toml >\"$OUT\""]),
+        "these were not refused",
+    );
     user::write_config(
         &fixture.home(),
         "[policy]\naudit_log = false\ndefault = \"log\"\ndynamic_args = \"allow\"\n",

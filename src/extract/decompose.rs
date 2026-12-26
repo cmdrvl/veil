@@ -326,6 +326,25 @@ impl SimpleCommand {
         self.operators.get(index).copied().flatten()
     }
 
+    /// The words a redirection may be among: those after the program, or all of
+    /// them where the line has none (`{ cat; } <x.csv` ends in one).
+    pub(super) fn words_with_redirections(&self) -> &[String] {
+        let start = usize::from(self.redirection(0).is_none());
+        self.argv.get(start..).unwrap_or_default()
+    }
+
+    /// The words after the program, without the files the line only writes:
+    /// naming one there reads nothing (bd-30b.5). The operators stay.
+    pub(super) fn args_but_write_targets(&self) -> Vec<String> {
+        (1..self.argv.len())
+            .filter(|&i| {
+                self.redirection(i - 1) != Some(Redirection::NextWord)
+                    || !redirect::only_writes(&self.argv[i - 1])
+            })
+            .map(|i| self.argv[i].clone())
+            .collect()
+    }
+
     /// The words of the redirections, in order: all the program is not handed.
     pub(super) fn redirection_words(&self) -> Vec<String> {
         let handed = self.handed_words(0);
@@ -402,10 +421,6 @@ pub(super) struct Run {
     vars: Vars,
     assigned: Vec<String>,
     pub(super) lookup_changed: bool,
-    /// What is being read was handed on by a line that used a value the shell
-    /// may not hold ([`Vars::may_be_inherited`]), as `sh -c "x >$f"` writes
-    /// one into its script: no redirect target in it can be trusted.
-    doubted: bool,
 }
 
 impl Run {
@@ -699,11 +714,7 @@ fn script_body(
         // words turn into below (bd-qe9). Only the words as written show which
         // `>` is an operator.
         let redirected = segment.text.contains('>');
-        let place = redirect::Place {
-            cwd: directory.path.as_deref(),
-            cwd_unresolved: directory.unresolved,
-            doubted: run.doubted,
-        };
+        let cwd = directory.path.as_deref();
         // asked before the line's own assignments are read (bd-bow)
         let doubtful = run.vars.may_be_inherited(&segment.text);
         let mut writes = Vec::new();
@@ -711,7 +722,7 @@ fn script_body(
             Some(words) => {
                 if redirected {
                     let raw: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
-                    writes = redirect::writes(&raw, &run.vars, &run.env, &place);
+                    writes = redirect::writes(&raw, &run.vars, &run.env, cwd);
                 }
                 words
             }
@@ -721,7 +732,7 @@ fn script_body(
                     return;
                 };
                 if redirected {
-                    writes = redirect::writes(&raw, &run.vars, &run.env, &place);
+                    writes = redirect::writes(&raw, &run.vars, &run.env, cwd);
                 }
 
                 // `f=data/x.csv` runs nothing; it tells the words that follow
@@ -814,11 +825,8 @@ fn script_body(
         }
         let saved = run.vars.scoped(&prefix);
         let line = (!writes.is_empty()).then(|| (out.len(), command.clone()));
-        let doubted = run.doubted;
-        run.doubted |= doubtful;
         let first_of_line = out.len();
         wrappers::expand(command, depth, run, out);
-        run.doubted = doubted;
         run.vars.restore(saved);
         // the last command of the line is the one whose output the pipe takes
         if matches!(segments.as_slice(), [next, ..] if next.takes_piped_text)
@@ -1064,8 +1072,16 @@ fn simple_command(
     let mut operators = Vec::with_capacity(words.len());
     let mut unresolved = Vec::new();
     let mut computed = Vec::new();
+    // where a line writes is no argument of the program: only `redirects_out`
+    // tells of it, resolved or not (bd-30b.5)
+    let mut next_is_written = false;
     for word in words {
-        if let Some(written) = word.unresolved {
+        let writes = word.operator.is_some() && redirect::only_writes(&word.text);
+        let is_written = std::mem::replace(
+            &mut next_is_written,
+            writes && word.operator == Some(Redirection::NextWord),
+        ) || writes;
+        if let Some(written) = word.unresolved.filter(|_| !is_written) {
             computed.push(word.text.clone());
             unresolved.push(written);
         }
@@ -1126,11 +1142,7 @@ fn keep_writes(
 
 /// Fills in what depends on the final argv, then adds the command to `out`.
 pub(super) fn emit(mut command: SimpleCommand, out: &mut Vec<SimpleCommand>) {
-    command.redirects_in = command
-        .argv
-        .get(1..)
-        .map(collect_input_redirect_paths)
-        .unwrap_or_default();
+    command.redirects_in = collect_input_redirect_paths(command.words_with_redirections());
     out.push(command);
 }
 

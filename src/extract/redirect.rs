@@ -1,4 +1,6 @@
-//! bd-qe9: the files a command line's output redirections write.
+//! bd-qe9: the files a command line's output redirections write. Only veil's
+//! own configuration is judged against them (bd-30b.5): writing any other file
+//! puts nothing in the agent's context.
 //!
 //! The words are read as written, quotes and all, because only there can an
 //! operator be told from a `'>'` handed to a command as data. The scanner puts
@@ -16,8 +18,8 @@ use super::expand::{ShellEnv, Vars};
 pub enum RedirectTarget {
     /// A file, by the path the shell will open.
     File(PathBuf),
-    /// A target veil cannot resolve to a file, as it was written. The shell
-    /// may open any file at all (bd-bow).
+    /// A target veil cannot resolve to a file, as it was written:
+    /// `"$D/.veil.toml"` still says which file it is.
     Unresolved(String),
 }
 
@@ -32,6 +34,13 @@ pub(super) fn after_operator(word: &str) -> Option<&str> {
     operator
         .strip_prefix("<>")
         .or_else(|| operator.strip_prefix('>'))
+}
+
+/// Whether a word written as a redirection only writes what it names. `<>`
+/// reads it too.
+pub(super) fn only_writes(word: &str) -> bool {
+    let operator = word.trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == '&');
+    operator.starts_with('>')
 }
 
 /// The target of each output redirection among `words`, as written.
@@ -72,25 +81,12 @@ fn is_descriptor(target: &str) -> bool {
     digits.chars().all(|ch| ch.is_ascii_digit())
 }
 
-/// Where the words of a line are run from, and how far veil can trust what it
-/// knows there.
-pub(super) struct Place<'a> {
-    pub cwd: Option<&'a Path>,
-    /// veil cannot be sure the shell is in `cwd`.
-    pub cwd_unresolved: bool,
-    /// The script the line is in was written with a value the shell may not
-    /// hold ([`Vars::may_be_inherited`]).
-    pub doubted: bool,
-}
-
-/// What the shell opens for writing when it runs the words `raw` at `place`. A
-/// target veil cannot be sure of is listed as unresolved, and so is the file
-/// veil would take it for, if any, which is judged too.
+/// What the shell opens for writing when it runs the words `raw` in `cwd`.
 pub(super) fn writes(
     raw: &[&str],
     vars: &Vars,
     env: &ShellEnv,
-    place: &Place<'_>,
+    cwd: Option<&Path>,
 ) -> Vec<RedirectTarget> {
     let mut writes = Vec::new();
 
@@ -100,12 +96,6 @@ pub(super) fn writes(
         let Some(words) = vars.words(&[written], env) else {
             continue;
         };
-        // whatever veil makes of such a target, the shell may make another
-        // thing of it, an empty value and so no word at all included
-        let doubted = place.doubted || vars.may_be_inherited(written);
-        if doubted {
-            writes.push(RedirectTarget::Unresolved(written.to_owned()));
-        }
         for word in words {
             let text = word.text;
             // `> >(cmd)` is a pipe to a command, which is judged as one
@@ -123,12 +113,7 @@ pub(super) fn writes(
             if text.is_empty() {
                 continue;
             }
-            // a relative name in a directory veil cannot follow may be any file
-            if place.cwd_unresolved && !doubted && !Path::new(&text).is_absolute() {
-                writes.push(RedirectTarget::Unresolved(written.to_owned()));
-            }
-            // and the file it names in veil's best guess at one is judged too
-            writes.push(RedirectTarget::File(match place.cwd {
+            writes.push(RedirectTarget::File(match cwd {
                 Some(cwd) => cwd.join(&text),
                 None => PathBuf::from(text),
             }));

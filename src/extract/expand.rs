@@ -181,8 +181,8 @@ impl Vars {
     /// shell will run it (`false && f=x`, `(f=x)`), and where it does not, the
     /// name keeps what the shell started with. That is so for a name veil's own
     /// environment holds, which the shell shares, and for whatever was worked
-    /// out from such a use. Redirect targets ask, and the `cd` one may be named
-    /// from; a reader's arguments do not (bd-bow).
+    /// out from such a use. A `cd` asks, since what is read after it is named
+    /// from there; a reader's arguments do not (bd-bow).
     pub(super) fn may_be_inherited(&self, written: &str) -> bool {
         if self.values.is_empty() && self.loops.is_empty() {
             return false;

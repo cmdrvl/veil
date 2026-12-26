@@ -418,13 +418,12 @@ fn redirections_are_not_paths_but_a_quoted_operator_cannot_hide_the_file() {
     assert_denied(&repo, &format!("awk 1 < {HOLDINGS}"));
     assert_denied(&repo, &format!("awk 1 <{HOLDINGS}"));
 
-    // Output redirections to /dev/null and descriptors are not paths. A target
-    // inside the protected tree is: a write there is a reference to it, and
-    // only the attached spelling (`>path`) is dropped as a redirection. The
-    // asymmetry is known; closing it needs the decomposer to strip redirects.
+    // Where a command writes is no path it reads (bd-30b.5), spaced or attached,
+    // and does not hide the file it does.
     assert_allowed(&repo, "awk 1 notes.md >/dev/null 2>&1");
-    assert_denied(&repo, "awk 1 notes.md > data/clients/out.csv");
+    assert_allowed(&repo, "awk 1 notes.md > data/clients/out.csv");
     assert_allowed(&repo, "awk 1 notes.md >data/clients/out.csv");
+    assert_denied(&repo, &format!("awk 1 > out.csv {HOLDINGS}"));
 }
 
 #[test]

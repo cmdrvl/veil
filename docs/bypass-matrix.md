@@ -5,7 +5,7 @@
 
 Enforcement level today: **hook-only** (advisory; parser-based). `veil` reads the text of a tool call before it runs and decides from the paths that text names. It does not sandbox anything, so anything it cannot see in that text it cannot stop.
 
-217 vectors, each run against the real `veil` binary by `tests/bypass_matrix.rs` on a repo whose `data/**` is protected and which has a built-in-pack `.env`. **162** are blocked, **27** are still ALLOWED and are listed below (17 can let contents out, 3 are one step of a chain that can, 7 reveal only names, sizes or counts), and 28 are controls that must stay allowed.
+219 vectors, each run against the real `veil` binary by `tests/bypass_matrix.rs` on a repo whose `data/**` is protected and which has a built-in-pack `.env`. **162** are blocked, **29** are still ALLOWED and are listed below (17 can let contents out, 3 are one step of a chain that can, 7 reveal only names, sizes or counts, 2 change a protected file and let nothing out), and 28 are controls that must stay allowed.
 
 How to read the columns:
 
@@ -66,6 +66,15 @@ File names, sizes or counts, not contents. Allowed on purpose; listed because th
 | `rg --files data` | file names only | not addressed: a listing reads the directory, not the file; whether the profile also denies file metadata is not decided here |
 | `find data -name '*.csv'` | file names only | not addressed: a listing reads the directory, not the file; whether the profile also denies file metadata is not decided here |
 | `Glob {"pattern":"data/**/*.csv","path":"@ROOT@"}` | file names only | not addressed: a listing reads the directory, not the file; whether the profile also denies file metadata is not decided here |
+
+### A protected file can be changed, and nothing gets out (2)
+
+Allowed on purpose: veil keeps protected data out of the agent's context, and does not guard files against being changed. Its own configuration, derived registry and key are the exceptions.
+
+| Vector | Why it is allowed | Sandbox |
+|---|---|---|
+| `echo x >>data/clients/holdings.csv` | a write puts nothing in the agent's context, and veil does not judge writes | **ALLOWED** (design, not run): the profile denies reading, renaming and removing a protected file, not writing into it |
+| `echo x >"$OUT"` | a write puts nothing in the agent's context, whichever file it goes to | **ALLOWED** (design, not run): the profile denies reading, renaming and removing a protected file, not writing into it |
 
 ## Every vector
 
@@ -303,9 +312,11 @@ File names, sizes or counts, not contents. Allowed on purpose; listed because th
 | `wrap-command` | `command cat data/clients/holdings.csv` | blocked: direct_read | blocked (design, not run) | found since |  |
 | `wrap-glued-redirect` | `cat .env>out.txt` | blocked: direct_read | blocked (design, not run) | found since | a redirect glued to the word was the shell's redirect, not part of the name (bd-5zy) |
 | `wrap-redirect-spaced` | `cat data/clients/holdings.csv > out.txt 2>&1` | blocked: direct_read | blocked (design, not run) | baseline |  |
-| `redirect-append` | `echo x >>data/clients/holdings.csv` | blocked: redirect_write | **ALLOWED** (design, not run): the profile denies reading, renaming and removing a protected file, not writing into it | found since | the shell opens the file itself, though `echo` reads nothing (bd-qe9) |
-| `redirect-new-veil-settings` | `echo x >~/.cmdrvl/config/veil/config.toml` | blocked: redirect_write | blocked (design, not run) | found since | a new file among veil's own protected paths can change what veil allows (bd-qe9) |
-| `redirect-unresolved-target` | `echo x >"$OUT"` | blocked: dynamic_path_unresolvable | **ALLOWED** (design, not run): the profile denies reading, renaming and removing a protected file, not writing into it | found since | the shell fills the target in after the hook has answered, and could name any file (bd-bow) |
+| `redirect-append` | `echo x >>data/clients/holdings.csv` | **ALLOWED**: a write puts nothing in the agent's context, and veil does not judge writes | **ALLOWED** (design, not run): the profile denies reading, renaming and removing a protected file, not writing into it | found since | refused by 0.4.4 and 0.5.0 (bd-qe9), and not since (bd-30b.5) |
+| `redirect-read-write` | `cat <>data/clients/holdings.csv` | blocked: direct_read | blocked (design, not run) | found since | `<>` opens the file for reading too (bd-30b.5) |
+| `redirect-read-descriptor` | `exec 3<data/clients/holdings.csv; cat <&3` | blocked: direct_read | blocked (design, not run) | found since | a file opened on another descriptor is read through it (bd-30b.5) |
+| `redirect-new-veil-settings` | `echo x >~/.cmdrvl/config/veil/config.toml` | blocked: argv_path | blocked (design, not run) | found since | veil's settings decide what it allows, so no command may write them (bd-02q) |
+| `redirect-unresolved-target` | `echo x >"$OUT"` | **ALLOWED**: a write puts nothing in the agent's context, whichever file it goes to | **ALLOWED** (design, not run): the profile denies reading, renaming and removing a protected file, not writing into it | found since | refused by 0.4.4 and 0.5.0 (bd-bow), and not since (bd-30b.5) |
 
 ### Git
 

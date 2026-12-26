@@ -252,3 +252,48 @@ fn a_redirect_is_still_no_reason_to_deny_what_names_nothing_protected() {
         assert!(!denied(&root, command), "should be allowed: {command}");
     }
 }
+
+/// Writing a file is not veil's to judge (bd-30b.5), but `<>` opens it for
+/// reading too: `cat <>x.csv` prints it. Whatever the descriptor, and wherever
+/// on the line it is written, that is a read.
+#[test]
+fn a_redirect_that_opens_a_protected_file_for_reading_is_refused() {
+    // a directory pattern, so that a path read wrong (`>data/...`) matches nothing
+    let root = repo("reads", Some(r#"["data/**"]"#));
+
+    let mut allowed = Vec::new();
+    for operator in ["<", "< ", "0<", "0< ", "<>", "<> ", "0<>", "0<> "] {
+        let open = format!("{operator}data/holdings.csv");
+        for command in [
+            format!("cat {open}"),
+            format!("awk 1 {open}"),
+            format!("{open} cat"),
+            format!("exec {open}; cat"),
+            format!("{{ cat; }} {open}"),
+            format!("( cat ) {open}"),
+            format!("while read l; do echo \"$l\"; done {open}"),
+        ] {
+            if !denied(&root, &command) {
+                allowed.push(command);
+            }
+        }
+    }
+    for operator in ["3<", "3< ", "3<>", "3<> "] {
+        let open = format!("{operator}data/holdings.csv");
+        for command in [
+            format!("cat {open} <&3"),
+            format!("exec {open}; cat <&3"),
+            format!("{{ cat <&3; }} {open}"),
+        ] {
+            if !denied(&root, &command) {
+                allowed.push(command);
+            }
+        }
+    }
+    assert!(
+        allowed.is_empty(),
+        "{} reads were allowed:\n{}",
+        allowed.len(),
+        allowed.join("\n")
+    );
+}
