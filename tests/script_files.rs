@@ -247,6 +247,66 @@ fn a_python_script_that_opens_a_protected_file_is_denied_like_the_same_code_give
 }
 
 #[test]
+fn a_remote_checkout_in_a_python_deployment_is_not_a_local_read() {
+    let repo = repo("remote-checkout");
+    user::write_config(&repo.root, "[sensitivity]\nprotected = [\"data/**\"]\n");
+    repo.write(
+        "prose.py",
+        "\"\"\"Update /data/ddp/checkout on the host.\"\"\"\n",
+    );
+    assert_allowed(&repo, "python3 prose.py");
+    repo.write(
+        "prose.py",
+        "\"\"\"Update /data/ddp/checkout on the host.\"\"\"\nopen(__doc__.split()[1])\n",
+    );
+    assert_denied(&repo, "python3 prose.py");
+    let script = r#""""Update /data/ddp/checkout on the host."""
+import argparse, shlex
+DESTINATION = "/data/ddp/checkout"
+def payload(*, remote_repo):
+    quoted = shlex.quote(remote_repo)
+    return f'cd {quoted}'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--remote-repo", default=DESTINATION)
+args = parser.parse_args()
+command = payload(remote_repo=args.remote_repo)
+client.send_command(DocumentName="AWS-RunShellScript", Parameters={"commands": [command]})
+"#;
+    repo.write("scripts/deploy.py", script);
+    for flags in ["--help", "--dry-run", "--rev 4f3b529 --expect-dag treasury"] {
+        assert_allowed(
+            &repo,
+            &format!(
+                "cd {} && python3 scripts/deploy.py {flags}",
+                repo.root.display()
+            ),
+        );
+    }
+    for read in [
+        "open(DESTINATION).read()",
+        "open(args.remote_repo).read()",
+        "open(getattr(args, 'remote_repo')).read()",
+        "open(f'{args.remote_repo}').read()",
+        "open(remote_repo).read()",
+        "open('/data/ddp/checkout').read()",
+        "open('/data/ddp/' + 'checkout').read()",
+        "subprocess.run(['cat', '/data/ddp/checkout'])",
+    ] {
+        repo.write("scripts/deploy.py", &format!("{script}\n{read}\n"));
+        assert!(call(&repo, "python3 scripts/deploy.py").denied(), "{read}");
+    }
+    repo.write(
+        "scripts/deploy.py",
+        &script.replace("client.send_command", "other.send"),
+    );
+    assert_denied(&repo, "python3 scripts/deploy.py");
+    repo.write("scripts/deploy.py", "DESTINATION = '/data/ddp/checkout'\n");
+    let verdict = assert_denied(&repo, "python3 scripts/deploy.py");
+    assert!(verdict.reason().contains("path mention"));
+    assert!(!verdict.reason().contains("/data/ddp/checkout"));
+}
+
+#[test]
 fn a_path_held_in_a_variable_is_still_a_path_in_the_script() {
     let repo = repo("variable");
     repo.write(

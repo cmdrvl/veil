@@ -748,7 +748,12 @@ fn evaluate_commands(
                 continue;
             }
 
-            let (decision, egress) = classify_egress(command, decision);
+            let (mut decision, egress) = classify_egress(command, decision);
+            if command.script.is_some()
+                && let Some(reason) = decision.reason.as_mut()
+            {
+                reason.push_str(" (path mention inferred from script text)");
+            }
             // a tree that is sent is logged as leaving, though not refused
             let egress = egress || directory_use == DirectoryUse::Sent;
             outcomes.push(CandidateOutcome {

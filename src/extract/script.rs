@@ -8,7 +8,7 @@
 //!
 //! - for Python, Node (also bun and deno), Ruby, Perl and R: the reads veil
 //!   already finds in a `-c` string (`open(...)`, `read_csv(...)`,
-//!   `readFileSync(...)`...) are direct reads, and every string or word in the
+//!   `readFileSync(...)`...) are direct reads, and each potential path in the
 //!   file that is shaped like a path is named like a word of a command, which the
 //!   path rule judges. A path built from literals (`os.path.join("data",
 //!   "clients", "a.csv")`, `Path(BASE) / "a.csv"`, `f"{BASE}/a.csv"`,
@@ -1328,7 +1328,35 @@ fn path_words(kind: InterpreterKind, text: &str, already: &[PathBuf], cwd: &Path
 }
 
 fn words(kind: InterpreterKind, text: &str) -> Vec<Word> {
-    let tokens = lex(kind, text);
+    let mut spans = Vec::new();
+    let mut tokens = lex_with_spans(kind, text, &mut spans);
+    let mut excluded = Vec::new();
+    if !spans.is_empty() {
+        let remote = remote_directory_default(&tokens);
+        for (index, span) in spans {
+            let Tok::Str(value) = &tokens[index] else {
+                continue;
+            };
+            let literal = &text[span.clone()];
+            let docstring = index == 0
+                && (literal.starts_with("\"\"\"") || literal.starts_with("'''"))
+                && value.contains(char::is_whitespace)
+                && tokens.iter().enumerate().all(|(i, token)| {
+                    !matches!(token, Tok::Ident(name) if name == "__doc__")
+                        || matches!(&tokens[..i],
+                            [.., Tok::Ident(parser), Tok::Punct(b'('), Tok::Ident(key), Tok::Punct(b'=')]
+                            if parser == "ArgumentParser" && key == "description")
+                })
+                && text[span.end..]
+                    .lines()
+                    .next()
+                    .is_none_or(|line| line.trim().is_empty());
+            if docstring || remote == Some(index) {
+                excluded.push(span);
+                tokens[index] = Tok::Punct(b';');
+            }
+        }
+    }
     let folder = Folder::new(&tokens);
     let mut words: Vec<Word> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1366,7 +1394,17 @@ fn words(kind: InterpreterKind, text: &str) -> Vec<Word> {
     // any word of the text, comments and all: no reading of the syntax is
     // needed to see `data/clients/a.csv`, and none can be led astray
     let mut bare: Vec<&str> = Vec::new();
-    for word in text.split(is_separator) {
+    let mut start = 0;
+    let mut visible = Vec::new();
+    for span in excluded {
+        visible.push(&text[start..span.start]);
+        start = span.end;
+    }
+    visible.push(&text[start..]);
+    for word in visible
+        .into_iter()
+        .flat_map(|part| part.split(is_separator))
+    {
         if word.contains('/') {
             add(word, true);
         } else if path_shaped(word) || is_dotfile(word) {
@@ -1431,6 +1469,65 @@ fn is_dotfile(word: &str) -> bool {
 
 // ---- reading the syntax just far enough to build paths ------------------------
 
+// Recognize a single remote directory default in an SSM script. Keep this
+// narrow: an option name alone says nothing about how the program uses it.
+// Other occurrences of the same path are still checked independently.
+fn remote_directory_default(tokens: &[Tok]) -> Option<usize> {
+    use Tok::{Ident, Punct, Str};
+    let is_ssm = tokens.windows(2).any(|w| matches!(w,
+        [Ident(send), Punct(b'(')] if send == "send_command"))
+        && tokens.windows(3).any(|w| matches!(w,
+            [Ident(key), Punct(b'='), Str(value)] if key == "DocumentName" && value == "AWS-RunShellScript"));
+    if !is_ssm {
+        return None;
+    }
+    let (name, field) = tokens.windows(8).find_map(|window| {
+        let [
+            Ident(add),
+            Punct(b'('),
+            Str(option),
+            Punct(b','),
+            Ident(default),
+            Punct(b'='),
+            Ident(constant),
+            Punct(b')'),
+        ] = window
+        else {
+            return None;
+        };
+        (add == "add_argument" && default == "default" && option.starts_with("--remote-"))
+            .then(|| (constant, option[2..].replace('-', "_")))
+    })?;
+    let uses = |target: &str| {
+        tokens
+            .iter()
+            .filter(|t| matches!(t, Ident(s) if s == target))
+            .count()
+    };
+    if uses(name) != 2
+        || uses(&field) != 4
+        || tokens
+            .iter()
+            .any(|t| matches!(t, Str(s) if s.contains(name) || s.contains(&field)))
+    {
+        return None;
+    }
+    let passed = tokens.windows(5).any(|w| matches!(w,
+        [Ident(key), Punct(b'='), Ident(_), Punct(b'.'), Ident(attr)] if key == &field && attr == &field));
+    let quoted = tokens.windows(6).any(|w| {
+        matches!(w,
+        [Ident(module), Punct(b'.'), Ident(quote), Punct(b'('), Ident(arg), Punct(b')')]
+        if module == "shlex" && quote == "quote" && arg == &field)
+    });
+    if !passed || !quoted {
+        return None;
+    }
+    tokens.windows(3).position(|w| matches!(w,
+        [Ident(binding), Punct(b'='), Str(value)] if binding == name
+            && value.starts_with('/') && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-".contains(&b))))
+        .map(|start| start + 2)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Tok {
     Str(String),
@@ -1441,9 +1538,19 @@ enum Tok {
 /// The strings, names and punctuation of a script, without comments. It knows
 /// enough of each language to find where a string ends (a string stops at the
 /// end of its line, so a stray quote cannot swallow the file) and nothing more.
+#[cfg(test)]
 fn lex(kind: InterpreterKind, text: &str) -> Vec<Tok> {
+    lex_with_spans(kind, text, &mut Vec::new())
+}
+
+fn lex_with_spans(
+    kind: InterpreterKind,
+    text: &str,
+    spans: &mut Vec<(usize, std::ops::Range<usize>)>,
+) -> Vec<Tok> {
     let bytes = text.as_bytes();
     let slash_comments = kind == InterpreterKind::Node;
+    let python = matches!(kind, InterpreterKind::Python);
     let mut tokens = Vec::new();
     let mut index = 0;
 
@@ -1459,8 +1566,11 @@ fn lex(kind: InterpreterKind, text: &str) -> Vec<Tok> {
         } else if slash_comments && byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
             index = block_comment_end(bytes, index + 2);
         } else if matches!(byte, b'\'' | b'"' | b'`') {
-            match string_at(bytes, index, kind == InterpreterKind::Python) {
+            match string_at(bytes, index, python) {
                 Some((content, next)) => {
+                    if python && content.contains('/') {
+                        spans.push((tokens.len(), index..next));
+                    }
                     tokens.push(Tok::Str(content));
                     index = next;
                 }

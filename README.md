@@ -817,6 +817,13 @@ What is judged depends on the language:
   `f"{BASE}/x.csv"` and `` `${BASE}/x.csv` `` (with `BASE` assigned a literal
   once), and the same for the Node `path.join`, Ruby `File.join` and R
   `file.path` forms.
+- Python module docstrings containing prose are skipped in the path-word scan.
+  For an SSM shell command, veil also recognizes a single absolute directory
+  default passed through an argparse remote option to a keyword argument and
+  quoted with `shlex.quote`. Additional uses of the constant or field keep the
+  ordinary checks. This is a syntactic heuristic. It cannot establish where a
+  value goes at runtime. Direct reads and subprocess commands are checked
+  separately.
 - The commands a program runs (`python3 -c "import os; os.system('cat .env')"`,
   `perl -e 'print \`cat .env\`'`, `awk 'BEGIN{system("cat .env")}'`): a call
   that hands a string to the shell or to exec is found in the code of `-c` and
