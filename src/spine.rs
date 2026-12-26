@@ -210,6 +210,47 @@ fn names_this_veil(program: &str, cwd: &Path) -> bool {
             })
 }
 
+/// Unlike a configured spine tool, a diagnostic must resolve to this very
+/// binary. A second veil earlier on PATH may implement a different command.
+pub(crate) fn is_path_diagnostic(program: &str, args: &[String], cwd: &Path) -> bool {
+    let [action, rest @ ..] = args else {
+        return false;
+    };
+    if !matches!(action.as_str(), "test" | "explain") {
+        return false;
+    }
+    let path = match rest {
+        [path] => path,
+        [flag, path] if flag == "--json" => path,
+        [path, flag] if flag == "--json" => path,
+        _ => return false,
+    };
+    if path.is_empty() || path.starts_with('-') {
+        return false;
+    }
+    if program != "veil" {
+        return program.ends_with("/veil") && names_this_veil(program, cwd);
+    }
+    let Some(search) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for directory in std::env::split_paths(&search) {
+        if !directory.is_absolute() {
+            return false;
+        }
+        let executable = directory.join("veil");
+        match fs::metadata(&executable) {
+            Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o111 != 0 => {
+                return executable.to_str().is_some_and(|p| names_this_veil(p, cwd));
+            }
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 fn left_pipeline(tokens: &[String]) -> &[String] {
     for (index, token) in tokens.iter().enumerate() {
         if is_pipeline_separator(token) {

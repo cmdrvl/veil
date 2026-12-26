@@ -1531,6 +1531,12 @@ missing or broken tools called out explicitly.
 
 ### Path Decisions for Wrappers
 
+The hook permits `veil test` and `veil explain` on one path when the command
+resolves to the running Veil binary. A bare `veil` must resolve through PATH
+to that binary. If the shell finds an older installation first, use the
+hook's absolute path. These commands report the predicted read decision.
+For a financial match on a term such as `ledger`, the reason names the term.
+
 A local wrapper that wants veil's decision about a path, such as an attachment
 about to be sent, can run `veil test <path> --json`, `veil explain <path> --json`
 or `veil scan <dir> --json` and parse stdout; it never needs to read stderr.

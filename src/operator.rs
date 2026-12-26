@@ -1942,7 +1942,7 @@ fn inspect_path(
     let registry = PackRegistry::with_built_ins();
     let sensitivity =
         registry.classify_with_policy(&normalized_path, &protected, protected_pattern.is_some());
-    let decision = evaluate_access(
+    let mut decision = evaluate_access(
         &EvaluationInput::new(
             ToolKind::Read,
             normalized_path.clone(),
@@ -1951,6 +1951,14 @@ fn inspect_path(
         &config,
         &registry,
     );
+    if let Some(reason) = &mut decision.reason
+        && sensitivity
+            .as_ref()
+            .is_some_and(|s| s.pack == "compliance.financial")
+        && let Some(term) = veil::packs::financial_term(&normalized_path)
+    {
+        reason.push_str(&format!(" (matched path term: {term})"));
+    }
 
     Ok(PathInspection {
         input_path: raw_path.to_string_lossy().into_owned(),

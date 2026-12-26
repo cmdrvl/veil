@@ -608,9 +608,20 @@ fn is_tabular_file(basename: &str) -> bool {
         || basename.ends_with(".tsv.gz")
 }
 
+const FINANCIAL_TERMS: &[&str] = &["trade", "trades", "transaction", "transactions", "ledger"];
+
+/// Report only the rule vocabulary, never arbitrary path text.
+pub fn financial_term(path: &Path) -> Option<&'static str> {
+    let view = PathView::new(path);
+    FINANCIAL_TERMS
+        .iter()
+        .copied()
+        .find(|term| view.has_term(term))
+}
+
 fn is_financial_file(path: &PathView, basename: &str) -> bool {
     is_structured_data_file(basename)
-        && (path.has_any_term(&["trade", "trades", "transaction", "transactions", "ledger"])
+        && (path.has_any_term(FINANCIAL_TERMS)
             || path.has_all_terms(&["fund", "holding"])
             || path.has_all_terms(&["fund", "holdings"])
             || path.has_all_terms(&["portfolio", "holding"])

@@ -65,6 +65,7 @@ fn run_hook(repo_root: &Path, home: &Path, command: &str, broker: bool) -> Hook 
 
     let mut veil = Command::new(VEIL);
     veil.current_dir(repo_root)
+        .env("PATH", Path::new(VEIL).parent().unwrap())
         .env("HOME", home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
@@ -144,6 +145,56 @@ fn veil_exec_of_an_authorized_tool_is_judged_as_the_tool() {
 }
 
 #[test]
+fn diagnostics_require_the_running_binary_and_a_single_path() {
+    let (repo_root, home) = repo("");
+    for command in [
+        "veil explain protected/x.csv".to_owned(),
+        "veil test protected/x.csv --json".to_owned(),
+        format!("{VEIL} explain --json protected/x.csv"),
+    ] {
+        let hook = run_hook(&repo_root, &home, &command, false);
+        assert_eq!(hook.decision, "allow", "{command}: {}", hook.reason);
+    }
+    for command in [
+        "veil test protected/x.csv protected/y.csv",
+        "veil explain protected/x.csv --raw",
+        "veil test protected/x.csv < protected/y.csv",
+        "veil explain protected/x.csv && cat protected/x.csv",
+        "PATH=./tools veil test protected/x.csv",
+        "./tools/veil explain protected/x.csv",
+        "veil test \"$unknown\" protected/x.csv",
+        "veil exec cat protected/x.csv",
+    ] {
+        let hook = run_hook(&repo_root, &home, command, false);
+        assert_eq!(hook.decision, "deny", "{command}");
+    }
+    let output = Command::new(VEIL)
+        .current_dir(&repo_root)
+        .env("HOME", &home)
+        .args(["explain", "protected/x.csv", "--json"])
+        .output()
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["decision"]["action"], "deny");
+    assert!(doc["match"]["protected_pattern"].is_string());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("secret,1"));
+    for action in ["test", "explain"] {
+        let output = Command::new(VEIL)
+            .current_dir(&repo_root)
+            .env("HOME", &home)
+            .args([action, "scratch-ledger.jsonl", "--json"])
+            .output()
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let reason = doc["decision"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("compliance.financial") && reason.contains("ledger"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
 fn veil_exec_authorizes_nothing_the_tool_alone_would_not() {
     let (repo_root, home) = repo("");
     fs::create_dir_all(repo_root.join("tools")).expect("tools dir");
@@ -165,8 +216,8 @@ fn veil_exec_authorizes_nothing_the_tool_alone_would_not() {
         "tools/veil exec shape protected/x.csv",
         "/tmp/veil exec shape protected/x.csv",
         // other veil subcommands are judged as before
-        "veil explain protected/x.csv",
-        "veil test protected/x.csv --json",
+        "./tools/veil explain protected/x.csv",
+        "./tools/veil test protected/x.csv --json",
         "veil shape protected/x.csv",
         "veil --describe exec shape protected/x.csv",
     ] {

@@ -519,7 +519,18 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
         (Vec::new(), PathExposure::None, false)
     } else {
         // in `git > ls-files show HEAD:x` the subcommand is `show`
-        let exposure = argv_exposure(program, &handed);
+        let exposure = if names_stand
+            && !command.lookup_changed
+            && command.computed.is_empty()
+            && command.patterns.is_empty()
+            && command.redirects_in.is_empty()
+            && args == handed
+            && crate::spine::is_path_diagnostic(program, &handed, cwd)
+        {
+            PathExposure::MetadataOnly
+        } else {
+            argv_exposure(program, &handed)
+        };
         let scans_directories = BULK_TRANSFER_COMMANDS.contains(&command_name(program));
         let paths = argv_paths(
             command,
