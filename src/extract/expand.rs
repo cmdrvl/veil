@@ -81,7 +81,13 @@ pub(super) struct Word {
     /// written for the first [`MAX_NAMED_UNRESOLVED`] of a command, an empty
     /// string after that.
     pub unresolved: Option<String>,
+    /// The shell reads the word as a pattern: it has a `*`, `?` or `[` that is
+    /// not quoted, or a brace list too long to expand.
+    pub pattern: bool,
 }
+
+/// The characters that make an unquoted word a pattern.
+pub(super) const PATTERN_CHARS: [char; 3] = ['*', '?', '['];
 
 /// The variables of one command string whose values veil is sure of.
 #[derive(Default)]
@@ -275,6 +281,7 @@ impl Vars {
                     text: written.to_owned(),
                     unresolved: Some(self.named_unresolved(written)),
                     operator: None,
+                    pattern: false,
                 });
             } else if !needs_expansion(written) {
                 // Most words are plain text: nothing to expand or to unquote.
@@ -282,6 +289,7 @@ impl Vars {
                     text: written.to_owned(),
                     unresolved: None,
                     operator: Redirection::written(written),
+                    pattern: written.contains(PATTERN_CHARS),
                 });
             } else if !written.contains('{') {
                 self.push_alternative(written, written, env, &mut words)?;
@@ -399,6 +407,7 @@ impl Vars {
 
         let unresolved = (processed.unresolved || too_many).then(|| self.named_unresolved(written));
         words.push(Word {
+            pattern: processed.pattern || (too_many && processed.text.contains('{')),
             text: processed.text,
             unresolved,
             // as written: a quoted `>` or one out of a variable is an argument
@@ -455,6 +464,7 @@ impl Vars {
         let mut out = String::with_capacity(raw.len());
         let mut unresolved = false;
         let mut quoted = false;
+        let mut pattern = false;
         let mut quote = Quote::None;
         let mut i = 0;
 
@@ -551,7 +561,14 @@ impl Vars {
                 }
                 (_, b'$') => {
                     let scope = Scope { env, binding };
-                    i = self.dollar(raw, i, quote, scope, &mut out, &mut unresolved);
+                    let start = out.len();
+                    let mut unknown = false;
+                    i = self.dollar(raw, i, quote, scope, &mut out, &mut unknown);
+                    unresolved |= unknown;
+                    // the shell reads an unquoted value as a pattern; `${f%.*}`
+                    // left as it was written is not one
+                    pattern |=
+                        quote == Quote::None && !unknown && out[start..].contains(PATTERN_CHARS);
                 }
                 _ => {
                     let mut end = i;
@@ -559,6 +576,7 @@ impl Vars {
                         end += 1;
                     }
                     out.push_str(&raw[i..end]);
+                    pattern |= quote == Quote::None && raw[i..end].contains(PATTERN_CHARS);
                     i = end;
                 }
             }
@@ -568,6 +586,7 @@ impl Vars {
             text: out,
             unresolved,
             quoted,
+            pattern,
         }
     }
 
@@ -646,6 +665,8 @@ struct Processed {
     unresolved: bool,
     /// The word had a quote or a backslash, so an empty result is still a word.
     quoted: bool,
+    /// See [`Word::pattern`].
+    pattern: bool,
 }
 
 /// Whether a written word has anything the expansion or the unquoting would
@@ -829,6 +850,7 @@ pub(super) fn plain_words(text: &str) -> Option<Vec<Word>> {
                     text: text[begin..i].to_owned(),
                     unresolved: None,
                     operator: Redirection::written(&text[begin..i]),
+                    pattern: text[begin..i].contains(PATTERN_CHARS),
                 });
                 start = None;
             }
@@ -842,6 +864,7 @@ pub(super) fn plain_words(text: &str) -> Option<Vec<Word>> {
             text: text[begin..].to_owned(),
             unresolved: None,
             operator: Redirection::written(&text[begin..]),
+            pattern: text[begin..].contains(PATTERN_CHARS),
         });
     }
 

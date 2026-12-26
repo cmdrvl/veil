@@ -348,6 +348,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
     let (mut paths, exposure) = match search_command_paths(
         program,
         &named,
+        &command.patterns,
         !command.redirects_in.is_empty(),
         command.stdin_piped,
     ) {
@@ -367,6 +368,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
         let more = match search_command_paths(
             program,
             &handed,
+            &command.patterns,
             !command.redirects_in.is_empty(),
             command.stdin_piped,
         ) {
@@ -797,7 +799,8 @@ fn argv_paths(
     let args = command.args_but_write_targets();
     let handed = command.handed_args();
 
-    for word in argv_path_words(program, &args, &handed, named, names_stand) {
+    let patterns = &command.patterns;
+    for word in argv_path_words(program, &args, &handed, patterns, named, names_stand) {
         let mut resolve = |raw: &str, found: &mut Vec<ArgvPath>| {
             let resolved = budget > 0;
             let path = if resolved {
@@ -820,7 +823,7 @@ fn argv_paths(
         };
 
         resolve(&word.text, &mut found);
-        if reads && let Some(directory) = directory_before_wildcard(&word.text) {
+        if reads && let Some(directory) = directory_before_wildcard(&word.text, word.expanded) {
             resolve(&directory, &mut found);
         }
     }
@@ -841,6 +844,9 @@ struct PathWord {
     /// Shaped like a file name (a slash, or a known extension), so it names a
     /// path whether or not one exists. A bare word is only one if it exists.
     certain: bool,
+    /// Something expands a pattern in it: the shell, where it is not quoted, or
+    /// the code a string literal is in (`select * from '*.csv'`).
+    expanded: bool,
 }
 
 /// The words of a command that may name a path, in order, without
@@ -848,40 +854,44 @@ struct PathWord {
 /// `key=value` (curl's `file=@x.csv`), drops a leading `@` or `<`, and takes
 /// each quoted literal inside a longer word (`select * from 'x.csv'`,
 /// `open('x.csv')`). The script handed to a shell is skipped: the decomposer
-/// runs it as commands of its own. `named` are added last, as certain paths.
+/// runs it as commands of its own. `patterns` are the words the shell expands.
+/// `named` are added last, as certain paths.
 /// A web address `curl`, `wget` or `gh api` only fetches is not a path, where
 /// `names_stand` ([`egress::is_fetched_address`]).
 fn argv_path_words(
     program: &str,
     args: &[String],
     handed: &[String],
+    patterns: &[String],
     named: &[String],
     names_stand: bool,
 ) -> Vec<PathWord> {
     let mut words: Vec<PathWord> = Vec::new();
-    let mut add = |text: &str| {
+    let mut add = |text: &str, expanded: bool| {
         let text = text.trim_start_matches(['@', '<']);
         let shaped = path_shaped(text);
         let plain = is_plain_name(text);
 
-        if text.is_empty()
-            || text == "-"
-            || !(shaped || plain)
-            || words.iter().any(|word| word.text == text)
-        {
+        if text.is_empty() || text == "-" || !(shaped || plain) {
+            return;
+        }
+        if let Some(known) = words.iter_mut().find(|word| word.text == text) {
+            known.expanded |= expanded;
             return;
         }
         words.push(PathWord {
             text: text.to_owned(),
             certain: shaped,
+            expanded,
         });
     };
+    let is_pattern = |word: &str| patterns.iter().any(|pattern| pattern == word);
     let shell = wrappers::SHELLS.contains(&command_name(program));
     let mut options_ended = false;
 
     // a line with no program starts with its redirection: `{ date; } >x.csv`
     if program.contains('/') && !is_redirection_word(program) {
-        add(program);
+        add(program, is_pattern(program));
     }
 
     // as written: what a word follows includes the redirections
@@ -904,26 +914,28 @@ fn argv_path_words(
             continue;
         }
 
+        let expanded = is_pattern(word);
         let option = !options_ended && word.starts_with('-') && word.len() > 1;
         if !option {
-            add(word);
+            add(word, expanded);
         } else if !word.starts_with("--")
             && let Some(attached) = word.get(2..)
             && path_shaped(attached)
         {
             // `-fdata/x.csv`, `-C/srv/data`: a short option with its value attached.
-            add(attached);
+            add(attached, expanded);
         }
         if let Some((_, value)) = word.split_once('=') {
-            add(value);
+            add(value, expanded);
         }
         // `git show HEAD:data/x.csv`, `scp data/x.csv host:/tmp`, `rsync host:x .`
         if let Some((_, tail)) = word.rsplit_once(':') {
-            add(tail);
+            add(tail, expanded);
         }
         if word.contains(['\'', '"']) {
             for literal in quoted_literals(word) {
-                add(literal);
+                // one with a blank is prose (`"done? see docs/x"`)
+                add(literal, !literal.contains(char::is_whitespace));
             }
         }
     }
@@ -937,7 +949,7 @@ fn argv_path_words(
         .into_iter()
         .chain(among_handed)
     {
-        add(&file);
+        add(&file, false);
     }
 
     // What the command's script names outright. `add` would drop a bare name
@@ -948,6 +960,7 @@ fn argv_path_words(
             words.push(PathWord {
                 text: file.clone(),
                 certain: true,
+                expanded: false,
             });
         }
     }
@@ -1500,10 +1513,11 @@ struct SearchPaths {
 /// it reads a redirect or, for the tools that do so, a pipe. An operand with a
 /// shell wildcard is kept literally and, when the search recurses, also as the
 /// directory before its first wildcard, since the shell will expand it into
-/// names this function cannot see.
+/// names this function cannot see. `patterns` are the words it expands.
 fn search_command_paths(
     program: &str,
     args: &[String],
+    patterns: &[String],
     has_input_redirect: bool,
     stdin_piped: bool,
 ) -> Option<SearchPaths> {
@@ -1608,7 +1622,8 @@ fn search_command_paths(
         .collect();
     for operand in operands {
         paths.push(operand.to_owned());
-        if recursive && let Some(directory) = directory_before_wildcard(operand) {
+        let expanded = patterns.iter().any(|pattern| pattern == operand);
+        if recursive && let Some(directory) = directory_before_wildcard(operand, expanded) {
             paths.push(directory);
         }
     }
@@ -1637,30 +1652,46 @@ fn looks_like_redirection(operand: &str) -> bool {
     rest.starts_with(['<', '>']) || rest.starts_with("&>")
 }
 
-fn has_shell_wildcard(operand: &str) -> bool {
-    operand.contains(['*', '?', '[', '{'])
+/// The directory a word with a wildcard starts from: the longest leading run of
+/// path components without one. `None` when the word has none, and when a
+/// wildcard comes first in a word nothing is known to `expand`.
+///
+/// A quoted word can still be a pattern to the program it is handed to (`duckdb`
+/// expands its own), so a directory it spells out ahead of a wildcard is named
+/// either way. It takes a word that is expanded to name the working directory or
+/// the root, which hold everything: JSON, a regular expression and `${name}/x`
+/// have these characters too (bd-30b.4).
+fn directory_before_wildcard(word: &str, expand: bool) -> Option<String> {
+    let mut prefix = PathBuf::new();
+    for component in Path::new(word).components() {
+        let text = component.as_os_str().to_string_lossy();
+        if !text.contains(expand::PATTERN_CHARS) && !text.contains('{') {
+            prefix.push(component);
+            continue;
+        }
+
+        let expanded = expand && (text.contains(expand::PATTERN_CHARS) || has_brace_list(&text));
+        return if prefix.parent().is_some() {
+            Some(prefix.to_string_lossy().into_owned())
+        } else if !expanded {
+            None
+        } else if prefix.has_root() {
+            Some("/".to_owned())
+        } else {
+            Some(".".to_owned())
+        };
+    }
+
+    None
 }
 
-/// The longest leading run of path components with no wildcard (`.` when the
-/// first component already has one), or `None` when there is no wildcard.
-fn directory_before_wildcard(operand: &str) -> Option<String> {
-    if !has_shell_wildcard(operand) {
-        return None;
-    }
-
-    let mut prefix = PathBuf::new();
-    for component in Path::new(operand).components() {
-        if has_shell_wildcard(&component.as_os_str().to_string_lossy()) {
-            break;
-        }
-        prefix.push(component);
-    }
-
-    if prefix.as_os_str().is_empty() {
-        Some(".".to_owned())
-    } else {
-        Some(prefix.to_string_lossy().into_owned())
-    }
+/// Whether `text` has a brace list (`{a,b}`, `{1..9}`), which `${name}` and
+/// `{name}` are not.
+fn has_brace_list(text: &str) -> bool {
+    text.split('{').skip(1).any(|rest| {
+        let inside = rest.split('}').next().unwrap_or_default();
+        inside.contains(',') || inside.contains("..")
+    })
 }
 
 fn collect_simple_reader_paths(args: &[String]) -> Vec<String> {

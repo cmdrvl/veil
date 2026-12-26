@@ -658,6 +658,7 @@ fn expand_inner(command: SimpleCommand, depth: usize, run: &mut Run, out: &mut V
                         redirects_out: Vec::new(),
                         unresolved: command.unresolved.clone(),
                         computed: command.computed.clone(),
+                        patterns: command.patterns.clone(),
                         assigned: Vec::new(),
                         origin: Origin::Wrapper,
                         stdin_piped: command.stdin_piped,

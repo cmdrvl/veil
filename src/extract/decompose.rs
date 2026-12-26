@@ -269,6 +269,9 @@ pub struct SimpleCommand {
     /// quoted word is not as it was written. A shell, `trap` or `env` handed
     /// one is handed text veil cannot know (bd-jn6).
     pub computed: Vec<String>,
+    /// The words of [`SimpleCommand::argv`] the shell reads as patterns. The
+    /// text does not show it: `'*.csv'` is handed over as it stands (bd-30b.4).
+    pub patterns: Vec<String>,
     /// Every value the command string assigns to a variable (`d=data/clients`),
     /// wherever in the string it is assigned. A protected directory named there
     /// puts the whole string in a protected context.
@@ -305,6 +308,7 @@ impl SimpleCommand {
             redirects_out: Vec::new(),
             unresolved: Vec::new(),
             computed: Vec::new(),
+            patterns: Vec::new(),
             assigned: Vec::new(),
             origin: Origin::Top,
             stdin_piped: false,
@@ -1110,6 +1114,7 @@ fn simple_command(
     let mut operators = Vec::with_capacity(words.len());
     let mut unresolved = Vec::new();
     let mut computed = Vec::new();
+    let mut patterns = Vec::new();
     // where a line writes is no argument of the program: only `redirects_out`
     // tells of it, resolved or not (bd-30b.5)
     let mut next_is_written = false;
@@ -1123,6 +1128,9 @@ fn simple_command(
             computed.push(word.text.clone());
             unresolved.push(written);
         }
+        if word.pattern {
+            patterns.push(word.text.clone());
+        }
         argv.push(word.text);
         operators.push(word.operator);
     }
@@ -1130,6 +1138,7 @@ fn simple_command(
     Some(SimpleCommand {
         unresolved,
         computed,
+        patterns,
         argv,
         operators,
         cwd: cwd.path.clone(),
