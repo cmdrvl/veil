@@ -537,6 +537,91 @@ fn short_has(word: &str, letters: &[char]) -> bool {
         .is_some_and(|group| !group.starts_with('-') && group.contains(letters))
 }
 
+/// The words of the command `program args` that say only where it writes: the
+/// destination of a copy or a download, the file of an output option. Nothing in
+/// that file is shown, so to name it there is not to read it (bd-30b.11).
+///
+/// Each is a whole word of `args`. A program is taken at its name, as for a
+/// directory it is given (`transfer.rs`).
+pub(super) fn only_written<'w>(program: &str, args: &'w [String]) -> Vec<&'w str> {
+    if !is_system_program(program) {
+        return Vec::new();
+    }
+    let name = super::command_name(program);
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    match name {
+        "cp" | "mv" | "install" | "ditto" | "rsync" | "scp" => {
+            // a backup or a swap gives what was there another name, and an
+            // abbreviated `--target-directory` makes the last word a source
+            let keeps = words.iter().any(|word| {
+                short_has(word, &['b', 'S'])
+                    || ["--b", "--su", "--exch"]
+                        .iter()
+                        .any(|option| word.starts_with(option))
+                    || (word.starts_with("--t")
+                        && !word.starts_with("--target-directory")
+                        && name != "rsync")
+            });
+            // `rsync a b --files-from x`: the last word is an option's value
+            let value_last = name == "rsync"
+                && words.iter().rev().nth(1).is_some_and(|before| {
+                    before.starts_with("--")
+                        && !before.contains('=')
+                        && !super::egress::is_rsync_flag(before)
+                });
+            if keeps || value_last {
+                return Vec::new();
+            }
+            let (_, destination, _) = Found::sources_and_destination(name, &words);
+            // `-t data`, or the word `--target-directory=data` it is part of
+            destination
+                .and_then(|to| {
+                    words.iter().rev().copied().find(|word| {
+                        *word == to || word.strip_prefix("--target-directory=") == Some(to)
+                    })
+                })
+                .into_iter()
+                .collect()
+        }
+        "aws" | "gsutil" | "rclone" => super::egress::copied_to(name, args).into_iter().collect(),
+        "curl" => after_option(&words, "--output", 'o', "sSfLkgv#"),
+        "wget" => after_option(&words, "--output-document", 'O', "qcNnv"),
+        "tee" => operands(&words, &[]),
+        "dd" => words
+            .into_iter()
+            .filter(|word| word.starts_with("of="))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `program` is a bare name, or one where the system keeps its programs:
+/// `./cp` may be anything.
+pub(super) fn is_system_program(program: &str) -> bool {
+    program.rsplit_once('/').is_none_or(|(directory, _)| {
+        matches!(
+            directory,
+            "/bin" | "/usr/bin" | "/usr/local/bin" | "/opt/homebrew/bin"
+        )
+    })
+}
+
+/// The word after `long`, or after `-x`, alone or behind letters of `flags`.
+fn after_option<'w>(words: &[&'w str], long: &str, short: char, flags: &str) -> Vec<&'w str> {
+    words
+        .windows(2)
+        .filter(|pair| {
+            pair[0] == long
+                || pair[0]
+                    .strip_prefix('-')
+                    .and_then(|cluster| cluster.strip_suffix(short))
+                    .is_some_and(|before| before.chars().all(|letter| flags.contains(letter)))
+        })
+        .map(|pair| pair[1])
+        .collect()
+}
+
 /// The files a `sed` is given: its operands, but for the script, which is the
 /// first of them where no `-e` or `-f` gives it.
 fn sed_files<'w>(words: &[&'w str]) -> Vec<&'w str> {

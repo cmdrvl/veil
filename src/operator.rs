@@ -161,6 +161,7 @@ struct PathInspection {
     decision: Decision,
     allowlist_pattern: Option<String>,
     protected_pattern: Option<String>,
+    exempt_pattern: Option<String>,
     sensitivity: Option<SensitivityResult>,
 }
 
@@ -890,6 +891,7 @@ fn config_json(config: &Config) -> Value {
     json!({
         "sensitivity": {
             "protected": config.sensitivity.protected,
+            "exempt": config.sensitivity.exempt,
         },
         "allowlist": {
             "safe_patterns": config.allowlist.safe_patterns,
@@ -943,6 +945,12 @@ fn render_config_human(config: &Config) -> String {
         "Sensitivity",
         "protected",
         &config.sensitivity.protected,
+    );
+    render_string_list(
+        &mut output,
+        "Exemptions",
+        "exempt",
+        &config.sensitivity.exempt,
     );
     render_string_list(
         &mut output,
@@ -1795,6 +1803,9 @@ fn render_explain_human(inspection: &PathInspection) -> String {
         "  protected_pattern: {}",
         inspection.protected_pattern.as_deref().unwrap_or("(none)")
     );
+    if let Some(pattern) = &inspection.exempt_pattern {
+        let _ = writeln!(output, "  exempt_pattern: {pattern}");
+    }
     let _ = writeln!(
         output,
         "  pack: {}",
@@ -1916,8 +1927,19 @@ fn inspect_path(
     let allowlist_pattern =
         first_matching_pattern(&config.allowlist.safe_patterns, &normalized_path)
             .map(str::to_owned);
-    let protected_pattern =
-        first_matching_pattern(&config.sensitivity.protected, &normalized_path).map(str::to_owned);
+    // the pattern that protects it, so none where `exempt` takes it back out
+    let protected_pattern = config
+        .sensitivity
+        .matcher()
+        .is_safe(&normalized_path)
+        .then(|| first_matching_pattern(&config.sensitivity.protected, &normalized_path))
+        .flatten()
+        .map(str::to_owned);
+    let exempt_pattern = protected_pattern
+        .is_none()
+        .then(|| first_matching_pattern(&config.sensitivity.exempt, &normalized_path))
+        .flatten()
+        .map(str::to_owned);
     let directory_sensitive = protected_pattern.is_some();
     let registry = PackRegistry::with_built_ins();
     let sensitivity = registry.classify(&normalized_path, directory_sensitive);
@@ -1937,6 +1959,7 @@ fn inspect_path(
         decision,
         allowlist_pattern,
         protected_pattern,
+        exempt_pattern,
         sensitivity,
     })
 }
@@ -2035,6 +2058,7 @@ fn inspection_json(inspection: &PathInspection) -> Value {
             "kind": inspection.match_kind(),
             "allowlist_pattern": inspection.allowlist_pattern,
             "protected_pattern": inspection.protected_pattern,
+            "exempt_pattern": inspection.exempt_pattern,
             "pack": inspection.sensitivity.as_ref().map(|value| value.pack.clone()),
             "severity": inspection.sensitivity.as_ref().map(|value| severity_name(&value.severity)),
             "confidence": confidence_json(inspection.sensitivity.as_ref().map(|value| value.confidence)),

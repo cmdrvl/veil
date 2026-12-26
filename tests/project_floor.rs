@@ -225,6 +225,20 @@ fn loosenings() -> Vec<Loosening> {
             read("filings/ledger.csv"),
         ),
         loosening(
+            "sensitivity.exempt",
+            "",
+            "[sensitivity]\nexempt = [\"protected/**\"]\n",
+            "sensitivity.exempt",
+            read("protected/notes.txt"),
+        ),
+        loosening(
+            "sensitivity.exempt adds to the user's",
+            "[sensitivity]\nexempt = [\"vault/**\"]\n",
+            "[sensitivity]\nexempt = [\"vault/**\", \"protected/**\"]\n",
+            "sensitivity.exempt",
+            bash("cat protected/notes.txt"),
+        ),
+        loosening(
             "spine.authorized_tools",
             "",
             "[spine]\nauthorized_tools = [\"cat\"]\n",

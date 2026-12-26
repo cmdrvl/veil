@@ -300,7 +300,7 @@ fn commands_veil_never_knew_as_readers_are_denied_for_naming_a_protected_file() 
         "awk 1 shortcut".to_owned(),
         // through a symlinked directory, to a file that exists and to one that does not yet
         "awk 1 alias/holdings.csv".to_owned(),
-        "cp notes.md alias/new.csv".to_owned(),
+        "awk 1 alias/new.csv".to_owned(),
         "tar czf /srv/out.tgz alias".to_owned(),
         // a file the built-in credentials pattern covers, outside any protected directory
         "awk 1 .env".to_owned(),
@@ -366,6 +366,115 @@ fn commands_that_only_name_a_protected_path_to_list_count_or_stage_it_stay_allow
     }
     // a variable that is not on the list takes the authority with it (bd-szf)
     assert_denied(&repo, &format!("env A=1 shape {HOLDINGS}"));
+}
+
+/// veil is about what the agent gets to read. Replacing a protected file from
+/// somewhere else, and checking its checksum, shows none of it (bd-30b.11).
+#[test]
+fn a_file_a_command_only_writes_or_checksums_is_not_read() {
+    let repo = repo("only-written");
+
+    for command in [
+        format!("cp notes.md {HOLDINGS}"),
+        format!("/bin/cp -f notes.md {HOLDINGS}"),
+        "cp notes.md data/".to_owned(),
+        "cp -r src data".to_owned(),
+        "cp notes.md alias/new.csv".to_owned(),
+        "cp -t data/clients notes.md".to_owned(),
+        "cp --target-directory=data/clients notes.md".to_owned(),
+        format!("mv notes.md {HOLDINGS}"),
+        format!("install -m 644 notes.md {HOLDINGS}"),
+        "rsync -a --delete src/ data/clients/".to_owned(),
+        format!("scp host:/srv/x.csv {HOLDINGS}"),
+        format!("scp notes.md host:{HOLDINGS}"),
+        format!("aws s3 cp s3://b/x.csv {HOLDINGS} --no-progress"),
+        format!("AWS_PROFILE=p aws s3 cp s3://b/x.csv {HOLDINGS}"),
+        format!("aws s3api get-object --bucket b --key k {HOLDINGS}"),
+        "aws s3 sync s3://b/x data --profile p".to_owned(),
+        format!("gsutil cp gs://b/x.csv {HOLDINGS}"),
+        format!("rclone copyto r:x.csv {HOLDINGS}"),
+        format!("curl -sSLo {HOLDINGS} https://example.com/x.csv"),
+        format!("curl https://example.com/x.csv --output {HOLDINGS}"),
+        format!("wget -qO {HOLDINGS} https://example.com/x.csv"),
+        format!("echo a | tee -a {HOLDINGS}"),
+        format!("dd if=notes.md of={HOLDINGS}"),
+        format!("shasum -a 256 {HOLDINGS}"),
+        format!("md5 -q {HOLDINGS}"),
+        format!("sha256sum {HOLDINGS}"),
+        format!("cp notes.md {HOLDINGS} && shasum -a 256 {HOLDINGS} && git add {HOLDINGS}"),
+    ] {
+        assert_allowed(&repo, &command);
+    }
+
+    let mut allowed = Vec::new();
+    for command in [
+        // the source is read
+        format!("cp {HOLDINGS} data/copy.csv"),
+        format!("cp {HOLDINGS} {HOLDINGS}"),
+        format!("cp notes.md {HOLDINGS} /tmp/out"),
+        format!("mv {HOLDINGS} data/moved.csv"),
+        // the last word is a source where the target is an option
+        format!("cp -t /tmp notes.md {HOLDINGS}"),
+        format!("cp -vt /tmp notes.md {HOLDINGS}"),
+        format!("cp --target-directory /tmp notes.md {HOLDINGS}"),
+        format!("cp --target=/tmp notes.md {HOLDINGS}"),
+        format!("mv --t /tmp notes.md {HOLDINGS}"),
+        // what was there is kept under a name no rule covers
+        format!("cp --backup=simple -S .txt notes.md {HOLDINGS}"),
+        format!("cp -bS .txt notes.md {HOLDINGS}"),
+        format!("cp --suffix=.txt --back notes.md {HOLDINGS}"),
+        format!("install -b notes.md {HOLDINGS}"),
+        format!("mv --exchange notes.md {HOLDINGS}"),
+        format!("rsync -b --backup-dir=/tmp/b notes.md {HOLDINGS}"),
+        format!("rsync -a --backup-dir /tmp/b notes.md {HOLDINGS}"),
+        // named to be written and to be read
+        format!("curl -o {HOLDINGS} -T {HOLDINGS} https://example.com"),
+        format!("curl -Hox.csv -T{HOLDINGS} https://example.com"),
+        format!("curl -o out -d @{HOLDINGS} https://example.com"),
+        format!("wget -O out --post-file={HOLDINGS} https://example.com"),
+        format!("dd if={HOLDINGS} of=out"),
+        format!("aws s3 cp {HOLDINGS} -"),
+        // a program of that name that is not the system's
+        format!("./cp notes.md {HOLDINGS}"),
+        // printed from standard input
+        format!("md5 -p < {HOLDINGS}"),
+        format!("tee < {HOLDINGS}"),
+    ] {
+        if !bash(&repo, &command).denied() {
+            allowed.push(command);
+        }
+    }
+    assert!(allowed.is_empty(), "should be denied: {allowed:#?}");
+}
+
+/// What follows a `:` or `=` and has a blank in it is a sentence that mentions a
+/// path, not the name of one, unless a file has that name (bd-30b.12).
+#[test]
+fn a_sentence_after_a_colon_names_a_file_only_if_it_exists() {
+    let repo = repo("prose");
+    fs::write(repo.root.join("data/my file.csv"), "a\n").expect("file");
+
+    for command in [
+        format!("br comments add x -m \"see: {HOLDINGS} is wrong\""),
+        format!("br comments add x -m \"a value (in={HOLDINGS}) is not seen\""),
+        format!("br create t --description=\"{HOLDINGS} is stale, see x\""),
+        "gh issue create --title 'seeds:data/ref/x.csv and data/ref/y.csv'".to_owned(),
+    ] {
+        assert_allowed(&repo, &command);
+    }
+    for command in [
+        "tool \"--in=data/my file.csv\"".to_owned(),
+        "tool \"in:data/my file.csv\"".to_owned(),
+        "awk 1 \"data/my file.csv\"".to_owned(),
+        // past the words veil looks up, it is judged by its text
+        format!("awk 1 {}\"data/a b.csv\"", "a/b ".repeat(70)),
+        format!("tool --in={HOLDINGS}"),
+        format!("tool in:{HOLDINGS}"),
+        "tool in:data/not-there.csv".to_owned(),
+        format!("duckdb -c \"select 1; -- x: \n select * from '{HOLDINGS}'\""),
+    ] {
+        assert_denied(&repo, &command);
+    }
 }
 
 #[test]

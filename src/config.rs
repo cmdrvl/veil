@@ -104,9 +104,31 @@ impl Default for McpConfig {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SensitivityConfig {
     pub protected: Vec<String>,
+    /// Paths `protected` does not cover after all (bd-30b.13). Only the system
+    /// and user config set it, and it leaves the built-in `~/.cmdrvl` patterns
+    /// and the sensitivity packs as they are.
+    pub exempt: Vec<String>,
+}
+
+impl SensitivityConfig {
+    /// Covers what `protected` does, but for the paths `exempt` takes out.
+    pub fn matcher(&self) -> SafePathMatcher {
+        let matcher = SafePathMatcher::from_patterns(self.protected.iter());
+        if self.exempt.is_empty() {
+            return matcher;
+        }
+        let kept = self
+            .protected
+            .iter()
+            .filter(|pattern| is_cmdrvl_config_protection_pattern(pattern));
+        matcher.except(
+            SafePathMatcher::from_patterns(self.exempt.iter()),
+            SafePathMatcher::from_patterns(kept),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -494,6 +516,7 @@ impl Config {
         Ok(Self {
             sensitivity: SensitivityConfig {
                 protected: default_cmdrvl_config_protection_patterns(home),
+                exempt: Vec::new(),
             },
             allowlist: AllowlistConfig {
                 safe_patterns: DEFAULT_SAFE_PATTERNS
@@ -541,10 +564,14 @@ impl Config {
         resolve_project_patterns(&mut layer, project_dir, home);
         let mut ignored = Vec::new();
 
-        if let Some(protected) = layer
-            .sensitivity
-            .and_then(|sensitivity| sensitivity.protected)
-        {
+        let sensitivity = layer.sensitivity.unwrap_or_default();
+        if let Some(exempt) = sensitivity.exempt {
+            let (_, refused): (Vec<_>, Vec<_>) = exempt
+                .into_iter()
+                .partition(|pattern| self.sensitivity.exempt.contains(pattern));
+            note_entries(&mut ignored, "sensitivity.exempt adds", &refused);
+        }
+        if let Some(protected) = sensitivity.protected {
             let removable = |pattern: &String| !is_cmdrvl_config_protection_pattern(pattern);
             if protected.is_empty() && self.sensitivity.protected.iter().any(removable) {
                 ignored.push("sensitivity.protected = [] (it removes no pattern)".to_owned());
@@ -714,11 +741,14 @@ impl Config {
     }
 
     fn apply_partial(&mut self, partial: PartialConfig) {
-        if let Some(sensitivity) = partial.sensitivity
-            && let Some(protected) = sensitivity.protected
-        {
-            self.sensitivity.protected =
-                protected_with_cmdrvl_profile(&self.sensitivity.protected, protected);
+        if let Some(sensitivity) = partial.sensitivity {
+            if let Some(protected) = sensitivity.protected {
+                self.sensitivity.protected =
+                    protected_with_cmdrvl_profile(&self.sensitivity.protected, protected);
+            }
+            if let Some(exempt) = sensitivity.exempt {
+                self.sensitivity.exempt = exempt;
+            }
         }
 
         if let Some(allowlist) = partial.allowlist
@@ -973,6 +1003,7 @@ impl PartialConfig {
         Ok(Self {
             sensitivity: protected.map(|items| PartialSensitivityConfig {
                 protected: Some(items),
+                exempt: None,
             }),
             allowlist: safe_patterns.map(|items| PartialAllowlistConfig {
                 safe_patterns: Some(items),
@@ -1017,6 +1048,7 @@ struct PartialMcpConfig {
 #[serde(deny_unknown_fields)]
 struct PartialSensitivityConfig {
     protected: Option<Vec<String>>,
+    exempt: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -2060,6 +2092,7 @@ mod tests {
         let env_overrides = PartialConfig {
             sensitivity: Some(PartialSensitivityConfig {
                 protected: Some(vec!["env/**".to_owned()]),
+                exempt: None,
             }),
             allowlist: None,
             spine: None,
@@ -2111,6 +2144,7 @@ mod tests {
         let env_overrides = PartialConfig {
             sensitivity: Some(PartialSensitivityConfig {
                 protected: Some(vec!["env/**".to_owned()]),
+                exempt: None,
             }),
             allowlist: None,
             spine: Some(PartialSpineConfig {
@@ -2259,6 +2293,7 @@ mod tests {
         let env_overrides = PartialConfig {
             sensitivity: Some(PartialSensitivityConfig {
                 protected: Some(vec!["env-only/**".to_owned()]),
+                exempt: None,
             }),
             allowlist: None,
             spine: None,

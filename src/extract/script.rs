@@ -670,6 +670,7 @@ fn named_paths(names: &[String], cwd: &Path) -> Vec<ArgvPath> {
                 path,
                 resolved,
                 of_pattern: false,
+                written: false,
             });
         }
     }
@@ -687,7 +688,7 @@ fn extraction(program: &str, name: &str, source: ScriptSource) -> CommandExtract
         argv_paths: Vec::new(),
         argv_exposure: PathExposure::None,
         argv_scans_directories: false,
-        argv_directory_stays: false,
+        argv_directory_use: super::DirectoryUse::Shown,
         unresolved: Vec::new(),
         cwd_unresolved: false,
         opaque: false,
@@ -1319,6 +1320,7 @@ fn path_words(kind: InterpreterKind, text: &str, already: &[PathBuf], cwd: &Path
             path,
             resolved,
             of_pattern: false,
+            written: false,
         });
     }
 

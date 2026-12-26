@@ -1,42 +1,68 @@
-//! Where what a command takes from a directory goes (bd-30b.6).
+//! What a command does with a directory it is given (bd-30b.6, bd-30b.10).
 //!
-//! A command that carries whole trees names everything beneath a directory it is
-//! given. When it sends that away, or prints it, a protected file under the
-//! directory is on its way out. When it copies, packs or builds here, nothing
-//! of the file is shown: the command is logged. This module tells the two
-//! apart. Whatever it does not recognise counts as leaving.
+//! A command that carries whole trees names everything beneath the directory.
+//! When it prints that, a protected file under the directory is read. When it
+//! copies, packs, builds, fetches or sends, nothing of the file is shown, and
+//! nobody named it: the command is logged. This module tells these apart.
+//! Whatever it does not recognise counts as printing.
 
-use super::command_name;
 use super::decompose::{PROCESS_SUBSTITUTION, SUBSTITUTION};
+use super::{DirectoryUse, command_name, egress};
 
-/// Whether what `program` takes from a directory among `args` (the words it is
-/// handed) stays on this machine and is not printed.
+/// What `program` does with a directory among `args`, the words it is handed.
 ///
 /// The name is taken at its word, even where the command changes what names run
 /// (`DOCKER_BUILDKIT=1 docker build .` counts as doing so). For a program veil
 /// does not know, a directory is only a name, so holding `cp` to more because it
 /// may be another program would protect nothing.
-pub(super) fn stays(program: &str, args: &[String]) -> bool {
+pub(super) fn directory_use(program: &str, args: &[String]) -> DirectoryUse {
+    use DirectoryUse::{Kept, Sent, Shown};
+
     if args.iter().any(|arg| is_a_stream(arg)) {
-        return false;
+        return Shown;
     }
+    let kept_if = |kept: bool| if kept { Kept } else { Shown };
+    // a transfer shows nothing whichever way it goes, `$DEST` included
+    let transfer = |transfers: bool, stays: bool| match (transfers, stays) {
+        (false, _) => Shown,
+        (true, true) => Kept,
+        (true, false) => Sent,
+    };
+    let has_verb = |verbs: &[&str]| args.iter().any(|arg| verbs.contains(&arg.as_str()));
 
     match command_name(program) {
-        "cp" | "mv" | "ditto" | "install" | "zip" => true,
-        "tar" => tar_stays(args),
-        "gzip" | "bzip2" | "xz" => !has_flag(args, &['c']) && !has_long(args, &["--st", "--to"]),
-        "unzip" => !has_flag(args, &['p', 'c']),
-        "7z" | "7za" => !args.iter().any(|arg| arg.starts_with("-so")),
-        "docker" | "podman" => is_image_build(args) && !build_is_printed(args),
-        "rsync" => is_local_copy(args) || only_fetches(args, &[]),
-        "scp" | "sftp" => only_fetches(args, &[]),
-        "aws" => {
-            args.first().is_some_and(|service| service == "s3")
-                && only_fetches(&args[1..], &["cp", "sync", "mv"])
+        "cp" | "mv" | "ditto" | "install" | "zip" => Kept,
+        "tar" => tar_use(args),
+        "gzip" | "bzip2" | "xz" => {
+            kept_if(!has_flag(args, &['c']) && !has_long(args, &["--st", "--to"]))
         }
-        "gsutil" => only_fetches(args, &["cp", "rsync", "mv"]),
-        "rclone" => only_fetches(args, &["copy", "copyto", "sync", "move", "moveto"]),
-        _ => false,
+        "unzip" => kept_if(!has_flag(args, &['p', 'c'])),
+        "7z" | "7za" => kept_if(!args.iter().any(|arg| arg.starts_with("-so"))),
+        "docker" | "podman" => kept_if(is_image_build(args) && !build_is_printed(args)),
+        "rsync" => transfer(true, is_local_copy(args) || only_fetches(args)),
+        "scp" => transfer(true, only_fetches(args)),
+        "sftp" => kept_if(only_fetches(args)),
+        "aws" => {
+            // behind global options, which take values: `--profile x s3 sync`
+            let verb = args.windows(2).position(|pair| {
+                pair[0] == "s3" && matches!(pair[1].as_str(), "cp" | "sync" | "mv")
+            });
+            transfer(
+                verb.is_some(),
+                verb.is_some_and(|at| only_fetches(&args[at + 2..])),
+            )
+        }
+        "gsutil" => transfer(
+            has_verb(&["cp", "rsync", "mv"]),
+            fetches_after_verb(args, &["cp", "rsync", "mv"]),
+        ),
+        "rclone" if has_long(args, &["--dump"]) => Shown,
+        "rclone" => {
+            const VERBS: &[&str] = &["copy", "copyto", "sync", "move", "moveto"];
+            transfer(has_verb(VERBS), fetches_after_verb(args, VERBS))
+        }
+        _ if egress::only_sends(program, args) => Sent,
+        _ => Shown,
     }
 }
 
@@ -71,8 +97,8 @@ pub(super) fn is_remote(word: &str) -> bool {
 }
 
 /// The words of `args` that are not options. The value of an option is among
-/// them, since which options take one is not known here: the callers answer
-/// "leaves" for a word that fits nowhere.
+/// them, since which options take one is not known here: the callers take a word
+/// that fits nowhere for a sign that the tree is sent.
 fn operands(args: &[String]) -> Vec<&str> {
     args.iter()
         .map(String::as_str)
@@ -88,24 +114,25 @@ fn is_local_copy(args: &[String]) -> bool {
 }
 
 /// Whether every operand but the last is remote and the last is not: the
-/// directory named is where a download is written. `verbs` are the subcommands
-/// that transfer, for a program that has them.
-fn only_fetches(args: &[String], verbs: &[&str]) -> bool {
-    let words = operands(args);
-    let words = match verbs {
-        [] => words.as_slice(),
-        _ if words.first().is_some_and(|verb| verbs.contains(verb)) => &words[1..],
-        _ => return false,
-    };
-
-    words.split_last().is_some_and(|(target, sources)| {
-        !sources.is_empty() && !is_remote(target) && sources.iter().all(|word| is_remote(word))
-    })
+/// directory named is where a download is written.
+fn only_fetches(args: &[String]) -> bool {
+    operands(args)
+        .split_last()
+        .is_some_and(|(target, sources)| {
+            !sources.is_empty() && !is_remote(target) && sources.iter().all(|word| is_remote(word))
+        })
 }
 
-/// Whether `tar` unpacks or lists, or packs into a file on this machine. With no
-/// archive named it writes to standard output.
-fn tar_stays(args: &[String]) -> bool {
+/// [`only_fetches`] for the words after the subcommand, one of `verbs`.
+fn fetches_after_verb(args: &[String], verbs: &[&str]) -> bool {
+    args.iter()
+        .position(|arg| verbs.contains(&arg.as_str()))
+        .is_some_and(|at| only_fetches(&args[at + 1..]))
+}
+
+/// `tar` unpacking, listing, or packing into a file. With no archive named it
+/// packs to standard output.
+fn tar_use(args: &[String]) -> DirectoryUse {
     /// Short options whose value is the rest of the cluster or the next word.
     const VALUED: &str = "bCTXIKNVgHLF";
     const VALUED_LONG: &[&str] = &[
@@ -156,7 +183,7 @@ fn tar_stays(args: &[String]) -> bool {
     if let Some(letters) = args.first().filter(|first| !first.starts_with('-')) {
         let valued = letters.chars().filter(|c| VALUED.contains(*c)).count();
         if letters.contains('O') || (letters.contains('f') && valued > 0) {
-            return false;
+            return DirectoryUse::Shown;
         }
         letters.chars().for_each(&mut mode);
         index = 1;
@@ -186,7 +213,7 @@ fn tar_stays(args: &[String]) -> bool {
                 "create" | "append" | "update" | "catenate" | "concatenate" => mode('c'),
                 "extract" | "get" | "list" | "diff" | "compare" => mode('x'),
                 // `--to-stdout`, `--to-command`
-                _ if name.starts_with("to") => return false,
+                _ if name.starts_with("to") => return DirectoryUse::Shown,
                 _ if value.is_none() && VALUED_LONG.contains(&name) => index += 1,
                 _ => {}
             }
@@ -197,7 +224,7 @@ fn tar_stays(args: &[String]) -> bool {
         };
         for (at, letter) in cluster.char_indices() {
             if letter == 'O' {
-                return false;
+                return DirectoryUse::Shown;
             }
             if letter == 'f' || VALUED.contains(letter) {
                 let attached = &cluster[at + letter.len_utf8()..];
@@ -216,10 +243,16 @@ fn tar_stays(args: &[String]) -> bool {
         }
     }
 
-    if packs {
-        archive.is_some_and(|file| !is_a_stream(file) && !is_remote(file))
-    } else {
-        unpacks
+    match archive {
+        Some(file) if packs && !is_a_stream(file) => {
+            if is_remote(file) {
+                DirectoryUse::Sent
+            } else {
+                DirectoryUse::Kept
+            }
+        }
+        _ if !packs && unpacks => DirectoryUse::Kept,
+        _ => DirectoryUse::Shown,
     }
 }
 
@@ -288,15 +321,16 @@ fn build_is_printed(args: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::DirectoryUse::{Kept, Sent, Shown};
     use super::*;
 
-    fn judged(line: &str) -> bool {
+    fn judged(line: &str) -> DirectoryUse {
         let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
-        stays(&words[0], &words[1..])
+        directory_use(&words[0], &words[1..])
     }
 
     #[test]
-    fn what_is_copied_packed_built_or_fetched_here_stays() {
+    fn what_is_copied_packed_built_or_fetched_here_is_kept() {
         for line in [
             "cp -r . ../b",
             "/bin/cp -r . ../b",
@@ -328,15 +362,41 @@ mod tests {
             "scp -r host:x .",
             "aws s3 sync s3://b/x .",
             "aws s3 cp s3://b/x . --quiet",
+            "aws --profile p s3 sync s3://b/x .",
             "gsutil -m cp -r gs://b/x .",
             "rclone copy r:x .",
         ] {
-            assert!(judged(line), "{line}");
+            assert_eq!(judged(line), Kept, "{line}");
+        }
+    }
+
+    /// Reversed in bd-30b.10: these were refused, though they show nothing.
+    #[test]
+    fn a_tree_that_goes_elsewhere_is_sent() {
+        for line in [
+            "tar cf host:/b.tar .",
+            "rsync -a ./ host:b",
+            "rsync -a ./ rsync://host/b",
+            "rsync -a ./ $DEST",
+            "rsync -a host:x ./ host:y",
+            "scp -r . host:",
+            "scp -r . b",
+            "scp -v -r . $HOST:x",
+            "aws s3 sync . s3://b",
+            "aws s3 cp --recursive . s3://b",
+            "aws --profile p --region r s3 sync . s3://b --delete",
+            "aws s3 cp --exclude s3://x . s3://b",
+            "gsutil cp -r . gs://b",
+            "gsutil -m rsync -r . gs://b",
+            "rclone copy . r:x",
+            "az storage blob upload-batch -s . -d c",
+        ] {
+            assert_eq!(judged(line), Sent, "{line}");
         }
     }
 
     #[test]
-    fn what_is_sent_printed_or_not_recognised_leaves() {
+    fn what_is_printed_or_not_recognised_is_shown() {
         for line in [
             "cp -r . /dev/stdout",
             "zip -r - .",
@@ -348,7 +408,6 @@ mod tests {
             "tar cfC - src .",
             "tar --create --file=- .",
             "tar --create .",
-            "tar cf host:/b.tar .",
             "tar cf /dev/stdout .",
             "tar c --exclude -f x .",
             "tar xOf b.tar .",
@@ -363,22 +422,18 @@ mod tests {
             "docker build --output type=tar,dest=- .",
             "docker run -v .:/x image build",
             "docker cp . c:/x",
-            "rsync -a ./ host:b",
-            "rsync -a ./ rsync://host/b",
-            "rsync -a ./ $DEST",
-            "rsync -a host:x ./ host:y",
-            "scp -r . host:",
-            "scp -r . b",
-            "aws s3 sync . s3://b",
-            "aws s3 cp --exclude s3://x . s3://b",
+            "aws s3 cp . -",
             "aws s3api put-object --body .",
+            "aws s3 ls .",
             "aws",
-            "gsutil cp -r . gs://b",
-            "rclone copy . r:x",
-            "curl -T . u",
+            "gsutil cat .",
+            "rclone cat .",
+            "rclone copy . r:x --dump bodies",
+            "sftp . host:",
+            "curl file:///x -T .",
             "pax -w .",
         ] {
-            assert!(!judged(line), "{line}");
+            assert_eq!(judged(line), Shown, "{line}");
         }
     }
 }

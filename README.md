@@ -601,17 +601,28 @@ into `data/`, or `data` itself), or when it sits inside a longer word as the
 value of `--opt=` or `key=@`, after a `:` (`git show HEAD:data/x.csv`,
 `scp host:data/x.csv`), or between quotes (`select * from 'data/x.csv'`). Naming
 a directory to a command that carries whole trees (`cp -r`, `tar`, `zip`,
-`rsync`, `scp`, `curl`, `docker`...) names everything beneath it, and where the
-tree goes decides. Sending it (`scp -r . host:`, `aws s3 sync . s3://b`) or
-printing it (`tar cz .`) is denied when a protected path is under it. A copy, an
-archive file or an image build here (`cp -r . ../b`, `tar czf ../b.tgz .`,
-`docker build .`, with `--push` too), and a download into the directory, show the
-agent nothing: they are allowed, and the audit log says that the directory holds
-protected paths. A directory that is itself protected (`cp -r data ../b`) and a
-protected file named outright stay denied, since the copy would have a name no
-rule covers. The cost: files inside a tree copied this way have such a name too,
-so give a copy that stays around its own rule, or a `**/name.csv` pattern that
-covers it anywhere. For any other command a directory is just a name. `cat`, `head`, `tail`, `less`, `more`, `bat`
+`rsync`, `scp`, `curl`, `docker`...) names everything beneath it. Printing it
+(`tar cz .`) is denied when a protected path is under it. A copy, an archive
+file, an image build (`cp -r . ../b`, `tar czf ../b.tgz .`, `docker build .`,
+with `--push` too) or an upload (`scp -r . host:`, `aws s3 sync . s3://b`) shows
+the agent nothing: it is allowed, and the audit log says that the directory holds
+protected paths, with `class: egress` for an upload. A directory that is itself
+protected (`cp -r data ../b`, `scp -r data host:`) and a protected file named
+outright stay denied. The cost: a protected file inside a tree that is sent
+leaves with only that record to show for it, and one inside a tree that is copied
+has a name no rule covers. So give a copy that stays around its own rule, or a
+`**/name.csv` pattern that covers it anywhere. For any other command a directory
+is just a name.
+
+What a command only writes is not read. The destination of `cp`, `mv`, `install`,
+`rsync` and `scp`, of `aws s3 cp`, `mv` and `sync` and the like, the file of
+`curl -o`, `wget -O` and `dd of=`, and what `tee` is given are not judged: `cp
+new.csv data/x.csv` replaces a protected file and shows none of it. The sources
+are judged, and so is the destination when an option keeps what was there under
+another name (`cp --backup`, `rsync --backup-dir`, `mv --exchange`).
+
+A sentence that follows a `:` or an `=` (`-m "see: data/x.csv is wrong"`) names a
+file only if one has that name. `cat`, `head`, `tail`, `less`, `more`, `bat`
 and the grep family keep their own parsing, so a grep pattern with a slash is
 not a path. `/dev` and `/proc` are ignored, except the file-descriptor paths
 that stay blocked.
@@ -619,7 +630,9 @@ that stay blocked.
 A short list of commands only print names, counts, sizes or types, or create,
 remove or re-permission what they name, and are allowed with an audit record:
 `ls`, `wc`, `stat`, `du`, `file`, `test`, `find` (its `-exec` command is judged
-on its own), `mkdir`, `touch`, `rm`, `chmod`, `echo`, `cd`, and `git add`, `rm`,
+on its own), `mkdir`, `touch`, `rm`, `chmod`, `echo`, `cd`, the checksum programs
+(`shasum`, `sha256sum`, `md5`, `cksum`...; a checksum can confirm a guess at the
+contents of a very small file), and `git add`, `rm`,
 `mv`, `restore`, `reset`, `checkout`, `status`, `ls-files`, `check-ignore`,
 `commit`. Anything else that names a protected path, including `git diff`,
 `git show`, `git log` and `ln`, is judged as a read.
@@ -1276,6 +1289,9 @@ protected = [
     "*.nport.xml",
     "exports/*.csv",
 ]
+# Folders of ordinary data that a pattern above covers all the same (see
+# Exempting A Folder). Only the system and user files can set it.
+# exempt = ["shop/dbt-project/**"]
 
 [spine]
 # Spine tools allowed to process sensitive files as subprocesses
@@ -1345,6 +1361,32 @@ state, holon doctor runs, receipts, migration records, and deprecation notices.
 That profile is preserved when user, project, or environment protected patterns
 are supplied.
 
+#### Exempting A Folder
+
+`protected = ["data/**"]` in your own config covers every `data` folder on the
+machine, reference data in a tracked dbt project included. To work on such a
+project as on any other code, name it in the user config
+(`~/.cmdrvl/config/veil/config.toml`), beside `protected`:
+
+```toml
+[sensitivity]
+protected = ["data/**", "*.csv"]
+exempt = ["shop/dbt-project/**"]   # this folder, in any checkout
+```
+
+Patterns are written as in `protected`: a relative one matches wherever those
+folders stand together, an absolute one a single place. An exempt path is then
+an ordinary file: its contents can be read, copied and sent, and it leaves no
+audit record. So exempt a folder only if all of it may be read, what the project
+builds there included.
+
+An exemption takes back your own `protected` patterns and nothing else. A `.env`
+or a key in the folder is still refused by the built-in packs, `~/.cmdrvl` stays
+protected, and a link that leads out of the folder is judged by where it leads. It
+outranks what a project file protects. `veil explain PATH` names the exemption
+that applies. The profiles `veil sandbox` writes and the outbound corpus do not
+use exemptions.
+
 #### What a project config may change
 
 A `.veil.toml` arrives with a repository, and an agent working there is the one
@@ -1355,6 +1397,7 @@ stricter, works as written.
 | Key | A project file may |
 |---|---|
 | `sensitivity.protected` | add patterns; a lower layer's patterns stay |
+| `sensitivity.exempt` | change nothing |
 | `allowlist.safe_patterns` | keep only entries the lower list covers: the same entry, a path or name it matches, or a `dir/**` inside one of its trees |
 | `spine.authorized_tools` | drop tools, written as the lower layer writes them |
 | `spine.denied_flags` | add flags; a key that leaves a lower flag out, `default` included, does not remove it |
@@ -1474,7 +1517,7 @@ Every document carries `"schema_version": "veil.path-decision.v1"`:
 ```
 
 `explain` adds a `match` object (`kind`, `pack`, `protected_pattern`,
-`allowlist_pattern`, `severity`, `confidence`, `directory_sensitive`), and
+`exempt_pattern`, `allowlist_pattern`, `severity`, `confidence`, `directory_sensitive`), and
 `scan` returns `{ "schema_version", "root", "files": [...] }` with one
 `input_path`/`normalized_path`/`match`/`decision` entry per file. An allow or a
 deny exits 0, so read `decision.action`. When no decision can be made (an

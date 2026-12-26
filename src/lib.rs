@@ -34,8 +34,8 @@ use evaluator::{
     DynamicReason, EvaluationInput, PolicyMatchers, dynamic_args_decision, evaluate_access_with,
 };
 use extract::{
-    CommandExtraction, ConfigWrite, Origin, PathExposure, RedirectTarget, STDIN_ARGUMENTS,
-    SUBSTITUTION, ScriptSource, WriteReach, extract_read_or_grep_paths,
+    CommandExtraction, ConfigWrite, DirectoryUse, Origin, PathExposure, RedirectTarget,
+    STDIN_ARGUMENTS, SUBSTITUTION, ScriptSource, WriteReach, extract_read_or_grep_paths,
 };
 use hook::parse_hook_input;
 use packs::PackRegistry;
@@ -659,7 +659,10 @@ fn evaluate_commands(
         // No command writes veil's derived registry or its key, whatever it
         // does with what it reads (bd-3qw): `echo` only names its words, but
         // `echo x >derived.key` replaces the key.
-        outcomes.extend(command.write_targets.iter().filter_map(|target| {
+        let written = command.argv_paths.iter().filter(|argv| argv.written);
+        let targets = command.write_targets.iter();
+        let targets = targets.chain(written.map(|argv| &argv.path));
+        outcomes.extend(targets.filter_map(|target| {
             Some(CandidateOutcome {
                 path: target.clone(),
                 decision: matchers.veil_state_write(target)?,
@@ -709,17 +712,23 @@ fn evaluate_commands(
 
         let program = command.argv.first().map(|word| command_basename(word));
 
-        for argv in &command.argv_paths {
+        for argv in command.argv_paths.iter().filter(|argv| !argv.written) {
             // Past the filesystem budget a word is only text, so it is judged
             // only if the text already matches a protected pattern.
             if !argv.resolved && !matchers.is_protected(&argv.path) {
                 continue;
             }
 
+            // the files a pattern picks are named, not only the directory
+            let directory_use = if argv.of_pattern {
+                DirectoryUse::Shown
+            } else {
+                command.argv_directory_use
+            };
             let mut evaluation_input =
                 EvaluationInput::new(hook_input.tool, argv.path.clone(), command.argv_exposure)
                     .with_argv_command(program.unwrap_or(""), command.argv_scans_directories)
-                    .with_directory_stays(command.argv_directory_stays && !argv.of_pattern);
+                    .with_directory_use(directory_use);
             if argv.resolved {
                 evaluation_input = evaluation_input.with_canonical_path();
             }
@@ -740,6 +749,8 @@ fn evaluate_commands(
             }
 
             let (decision, egress) = classify_egress(command, decision);
+            // a tree that is sent is logged as leaving, though not refused
+            let egress = egress || directory_use == DirectoryUse::Sent;
             outcomes.push(CandidateOutcome {
                 path: argv.path.clone(),
                 decision,

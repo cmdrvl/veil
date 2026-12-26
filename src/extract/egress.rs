@@ -210,6 +210,10 @@ const SEND_AWS: Sending = Sending {
         "storage-class",
         "content-type",
         "cache-control",
+        // of `s3api get-object`
+        "bucket",
+        "key",
+        "version-id",
     ],
 };
 
@@ -322,6 +326,30 @@ pub(super) fn only_sends(program: &str, args: &[String]) -> bool {
     }
 }
 
+/// Where `aws`, `gsutil` or `rclone` copies to, in a form veil knows. In any
+/// other the last word may be a source, or an option's value.
+pub(super) fn copied_to<'a>(name: &str, args: &'a [String]) -> Option<&'a str> {
+    let options = match name {
+        "aws" => SEND_AWS,
+        "gsutil" => SEND_GSUTIL,
+        "rclone" => SEND_RCLONE,
+        _ => return None,
+    };
+
+    match (name, options.operands(args)?.as_slice()) {
+        ("aws", ["s3", "cp" | "mv" | "sync", _, to] | ["s3api", "get-object", to])
+        | ("gsutil", ["cp" | "mv" | "rsync", _, .., to])
+        | ("rclone", ["copy" | "copyto" | "move" | "moveto" | "sync", _, to]) => Some(to),
+        _ => None,
+    }
+}
+
+/// Whether `word` is a long option of `rsync` known to take no value.
+pub(super) fn is_rsync_flag(word: &str) -> bool {
+    word.strip_prefix("--")
+        .is_some_and(|name| SEND_RSYNC.long_flags.contains(&name))
+}
+
 /// Files `program` names inside a word that veil takes whole.
 pub(super) fn operand_paths(program: &str, args: &[String]) -> Vec<String> {
     match command_name(program) {
@@ -422,7 +450,7 @@ const GH_API: ValuelessOptions = ValuelessOptions {
 
 /// What may make the shell turn one written word into others: a glob, a brace
 /// list or something it computes.
-const MAY_BE_REWRITTEN: &[char] = &[
+pub(super) const MAY_BE_REWRITTEN: &[char] = &[
     '*',
     '?',
     '[',

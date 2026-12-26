@@ -747,6 +747,7 @@ mod tests {
                     .into_iter()
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect(),
+                ..Default::default()
             },
             allowlist: AllowlistConfig {
                 safe_patterns: Vec::new(),

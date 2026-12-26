@@ -8,6 +8,9 @@ use std::path::{Component, Path, PathBuf};
 /// it asks whether the directory itself is covered by a `dir/**` pattern.
 pub const DIRECTORY_PROBE: &str = ".veil-directory-probe";
 
+/// How many quoted literals of one word veil judges on their own.
+pub const QUOTED_LITERALS_MAX: usize = 32;
+
 pub const DEFAULT_SAFE_PATTERNS: &[&str] = &[
     "*.md",
     "*.toml",
@@ -38,6 +41,15 @@ pub struct SafePathMatcher {
     /// the same question without trying each one.
     patterns: Vec<CompiledPattern>,
     index: PatternIndex,
+    exemption: Option<Box<Exemption>>,
+}
+
+/// Paths a matcher does not cover although one of its patterns does.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Exemption {
+    paths: PatternIndex,
+    /// The patterns the exemption does not reach.
+    kept: PatternIndex,
 }
 
 impl Default for SafePathMatcher {
@@ -58,7 +70,33 @@ impl SafePathMatcher {
             .collect();
         let index = PatternIndex::build(&patterns);
 
-        Self { patterns, index }
+        Self {
+            patterns,
+            index,
+            exemption: None,
+        }
+    }
+
+    /// No longer covers what `exempt` does, unless one of `kept`, which are
+    /// among this matcher's patterns, covers it.
+    pub fn except(mut self, exempt: Self, kept: Self) -> Self {
+        self.exemption = Some(Box::new(Exemption {
+            paths: exempt.index,
+            kept: kept.index,
+        }));
+        self
+    }
+
+    fn covers(&self, path: &NormalizedPath, directories: bool) -> bool {
+        self.index.matches(path, directories)
+            && self.exemption.as_ref().is_none_or(|exemption| {
+                exemption.kept.matches(path, directories)
+                    // one of the quoted texts not looked at may be another path
+                    || path.quotes() > 2 * QUOTED_LITERALS_MAX
+                    || !exemption
+                        .paths
+                        .matches(path.past_quotes().as_ref().unwrap_or(path), true)
+            })
     }
 
     pub fn is_safe<P>(&self, path: P) -> bool
@@ -66,7 +104,7 @@ impl SafePathMatcher {
         P: AsRef<Path>,
     {
         let normalized = NormalizedPath::from_path(path.as_ref());
-        self.index.matches(&normalized, true)
+        self.covers(&normalized, true)
     }
 
     /// Whether `directory` is itself covered, so that anything created in it
@@ -178,7 +216,7 @@ impl SafePathMatcher {
     /// Whether a pattern other than `dir/**` covers `path`.
     fn matches_file_pattern(&self, path: &Path) -> bool {
         let normalized = NormalizedPath::from_path(path);
-        self.index.matches(&normalized, false)
+        self.covers(&normalized, false)
     }
 
     fn covers_target(&self, link: &Path) -> bool {
@@ -617,6 +655,30 @@ impl NormalizedPath {
         }
     }
 
+    /// The path without what stands before a quote in each of its components,
+    /// where one has a quote. Code handed to a program is also judged whole, as
+    /// if it were a path (`open('shop/dbt/x.csv')`), and the first component of
+    /// what it names then sticks to the code before it. `None` without a quote.
+    fn past_quotes(&self) -> Option<Self> {
+        if self.quotes() == 0 {
+            return None;
+        }
+        let components: Vec<String> = self
+            .components
+            .iter()
+            .map(|part| part.rsplit(['\'', '"']).next().unwrap_or(part).to_owned())
+            .collect();
+        let full_path = components.join("/");
+        Some(Self {
+            components,
+            full_path,
+        })
+    }
+
+    fn quotes(&self) -> usize {
+        self.full_path.matches(['\'', '"']).count()
+    }
+
     fn basename(&self) -> Option<&str> {
         self.components.last().map(String::as_str)
     }
@@ -753,6 +815,33 @@ mod tests {
         let scan = matcher(&["data/**"]).scan_directory(&root, 1_000);
 
         assert_eq!(scan, DirectoryScan::Protected(root.join("data")));
+    }
+
+    #[test]
+    fn an_exemption_takes_out_all_but_the_kept_patterns() {
+        let root = unique_dir("exempt");
+        put(&root, "shop/dbt/data/seed.csv");
+        put(&root, "shop/dbt/.keep/key");
+        let except = |exempt: &[&str]| {
+            matcher(&["data/**", "*.csv", ".keep/**"])
+                .except(matcher(exempt), matcher(&[".keep/**"]))
+        };
+        let matcher = except(&["shop/dbt/**"]);
+
+        assert!(!matcher.is_safe(root.join("shop/dbt/data/seed.csv")));
+        assert!(!matcher.covers_directory(&root.join("shop/dbt/data")));
+        assert!(matcher.is_safe(root.join("shop/dbt/.keep/key")));
+        assert!(matcher.is_safe(root.join("data/seed.csv")));
+        assert!(matcher.is_safe(root.join("shop/dbt-old/data/seed.csv")));
+        assert_eq!(
+            matcher.scan_directory(&root, 1_000),
+            DirectoryScan::Protected(root.join("shop/dbt/.keep"))
+        );
+        // one file, and not what is beside it
+        put(&root, "shop/dbt/data/other.csv");
+        let matcher = except(&["shop/dbt/data/seed.csv", ".keep/**"]);
+        assert!(!matcher.is_safe(root.join("shop/dbt/data/seed.csv")));
+        assert!(matcher.is_safe(root.join("shop/dbt/data/other.csv")));
     }
 
     #[test]

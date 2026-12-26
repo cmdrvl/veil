@@ -47,7 +47,10 @@ fn config(
     authorized_tools: Vec<String>,
 ) -> Config {
     Config {
-        sensitivity: SensitivityConfig { protected },
+        sensitivity: SensitivityConfig {
+            protected,
+            ..Default::default()
+        },
         allowlist: AllowlistConfig { safe_patterns },
         spine: SpineConfig {
             authorized_tools,

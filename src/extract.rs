@@ -2,10 +2,12 @@
 
 use probes as fs;
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::allowlist::QUOTED_LITERALS_MAX;
 use crate::types::ToolKind;
 
 mod config_writes;
@@ -71,6 +73,18 @@ pub enum PathExposure {
     ReadsContents,
 }
 
+/// What a command that carries whole trees does with a directory it is given
+/// ([`transfer::directory_use`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectoryUse {
+    /// It prints what is in it, or veil does not know that it does not.
+    Shown,
+    /// It copies, packs or builds from it, or writes into it, on this machine.
+    Kept,
+    /// It sends it somewhere and prints none of it.
+    Sent,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PathExtraction {
     pub exposure: PathExposure,
@@ -121,9 +135,8 @@ pub struct CommandExtraction {
     /// Whether a directory among `argv_paths` stands for everything beneath it.
     /// True for the commands that copy, archive or upload whole trees.
     pub argv_scans_directories: bool,
-    /// What the command takes from such a directory stays on this machine and
-    /// is not printed ([`transfer::stays`]).
-    pub argv_directory_stays: bool,
+    /// What the command does with such a directory.
+    pub argv_directory_use: DirectoryUse,
     /// Words that depend on something veil cannot resolve to a path: a
     /// variable it was not told the value of, a `$( )` result, or what `xargs`
     /// reads from standard input ([`STDIN_ARGUMENTS`]). As written (bd-2mi).
@@ -201,6 +214,9 @@ pub struct ArgvPath {
     /// A directory named only as the start of a pattern: the command is handed
     /// files in it, which veil cannot see, and not the directory.
     pub of_pattern: bool,
+    /// The command only writes it ([`config_writes::only_written`]): nothing in
+    /// it is read, so only veil's own files are kept from it.
+    pub written: bool,
 }
 
 /// How many words of one command veil resolves against the filesystem for the
@@ -219,7 +235,7 @@ impl CommandExtraction {
             argv_paths: Vec::new(),
             argv_exposure: PathExposure::None,
             argv_scans_directories: false,
-            argv_directory_stays: false,
+            argv_directory_use: DirectoryUse::Shown,
             unresolved: Vec::new(),
             cwd_unresolved: false,
             opaque: false,
@@ -341,7 +357,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
             argv_paths: Vec::new(),
             argv_exposure: PathExposure::None,
             argv_scans_directories: false,
-            argv_directory_stays: false,
+            argv_directory_use: DirectoryUse::Shown,
             unresolved: Vec::new(),
             cwd_unresolved: command.cwd_unresolved,
             opaque: true,
@@ -525,7 +541,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
         argv_paths,
         argv_exposure,
         argv_scans_directories,
-        argv_directory_stays: argv_scans_directories && transfer::stays(program, &handed),
+        argv_directory_use: transfer::directory_use(program, &handed),
         unresolved,
         cwd_unresolved: command.cwd_unresolved,
         opaque: false,
@@ -538,7 +554,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
         egress: egress::is_egress(program, args) || egress::is_egress(program, &handed),
         // `./curl` may be any program, and so may `curl` where the line changes
         // what names run
-        only_sends: !program.contains('/')
+        only_sends: config_writes::is_system_program(program)
             && !command.lookup_changed
             && egress::only_sends(program, &handed),
         script: None,
@@ -622,48 +638,10 @@ fn unresolved_files(unresolved: &[String], paths: &[String]) -> Vec<String> {
 /// the readers and bulk transfers veil already knows. With an argument veil
 /// cannot resolve, any of them may be reading a protected file.
 const CONTENT_FILTER_COMMANDS: &[&str] = &[
-    "awk",
-    "gawk",
-    "mawk",
-    "sed",
-    "gsed",
-    "jq",
-    "yq",
-    "cut",
-    "sort",
-    "uniq",
-    "tr",
-    "paste",
-    "join",
-    "comm",
-    "column",
-    "nl",
-    "fold",
-    "fmt",
-    "rev",
-    "tac",
-    "xxd",
-    "od",
-    "hexdump",
-    "strings",
-    "base64",
-    "md5sum",
-    "sha1sum",
-    "sha256sum",
-    "sha512sum",
-    "cksum",
-    "diff",
-    "cmp",
-    "split",
-    "iconv",
-    "dd",
-    "sqlite3",
-    "duckdb",
-    "zcat",
-    "gzcat",
-    "bzcat",
-    "xzcat",
-    "zgrep",
+    "awk", "gawk", "mawk", "sed", "gsed", "jq", "yq", "cut", "sort", "uniq", "tr", "paste", "join",
+    "comm", "column", "nl", "fold", "fmt", "rev", "tac", "xxd", "od", "hexdump", "strings",
+    "base64", "diff", "cmp", "split", "iconv", "dd", "sqlite3", "duckdb", "zcat", "gzcat", "bzcat",
+    "xzcat", "zgrep",
 ];
 
 /// Whether an argument veil cannot resolve is blocked for this program even
@@ -704,10 +682,53 @@ fn is_known_reader(program: &str) -> bool {
 /// allows them and the audit log records the access. A short, closed list:
 /// anything else that names a protected path is judged as a read.
 const NAMES_AND_COUNTS_COMMANDS: &[&str] = &[
-    "ls", "dir", "vdir", "wc", "stat", "du", "df", "tree", "file", "test", "[", "[[", "find",
-    "realpath", "readlink", "basename", "dirname", "mkdir", "rmdir", "touch", "rm", "chmod",
-    "chown", "chgrp", "cd", "pushd", "popd", "pwd", "echo", "printf", "true", "false", "which",
-    "type", "mktemp",
+    "ls",
+    "dir",
+    "vdir",
+    "wc",
+    "stat",
+    "du",
+    "df",
+    "tree",
+    "file",
+    "test",
+    "[",
+    "[[",
+    "find",
+    "realpath",
+    "readlink",
+    "basename",
+    "dirname",
+    "mkdir",
+    "rmdir",
+    "touch",
+    "rm",
+    "chmod",
+    "chown",
+    "chgrp",
+    "cd",
+    "pushd",
+    "popd",
+    "pwd",
+    "echo",
+    "printf",
+    "true",
+    "false",
+    "which",
+    "type",
+    "mktemp",
+    // a checksum says whether a file is the one expected (bd-30b.11)
+    "shasum",
+    "sha1sum",
+    "sha224sum",
+    "sha256sum",
+    "sha384sum",
+    "sha512sum",
+    "md5",
+    "md5sum",
+    "cksum",
+    "b2sum",
+    "b3sum",
 ];
 
 /// `git` subcommands that stage, restore, list or commit paths without
@@ -817,11 +838,37 @@ fn argv_paths(
     let mut budget = ARGV_FILESYSTEM_BUDGET;
     let mut resolver = ArgvResolver::new(cwd);
 
-    let args = command.args_but_write_targets();
-    let handed = command.handed_args();
+    let mut args = command.args_but_write_targets();
+    let mut handed = command.handed_args();
+    // Taken out once each: a file named to be read as well is still named. An
+    // empty word is left, since what a word follows says what it is. One the
+    // shell may rewrite is left as it is: it may come out as more than one word.
+    let mut written: Vec<String> = config_writes::only_written(program, &handed)
+        .into_iter()
+        .filter(|word| !word.contains(egress::MAY_BE_REWRITTEN))
+        .map(str::to_owned)
+        .collect();
+    for word in &written {
+        for words in [&mut args, &mut handed] {
+            if let Some(at) = words.iter().rposition(|other| other == word) {
+                words[at].clear();
+            }
+        }
+    }
+    if !written.is_empty() {
+        // none of them is an option, whatever it starts with
+        written.insert(0, "--".to_owned());
+    }
 
     let patterns = &command.patterns;
-    for word in argv_path_words(program, &args, &handed, patterns, named, names_stand) {
+    let read = argv_path_words(cwd, program, &args, &handed, patterns, named, names_stand);
+    let written = argv_path_words(cwd, program, &written, &[], patterns, &[], false);
+    let words = read
+        .into_iter()
+        .map(|word| (word, false))
+        // last, so that a file that is read as well is judged as read
+        .chain(written.into_iter().map(|word| (word, true)));
+    for (word, written) in words {
         let mut resolve = |raw: &str, of_pattern: bool, found: &mut Vec<ArgvPath>| {
             let resolved = budget > 0;
             let path = if resolved {
@@ -851,6 +898,7 @@ fn argv_paths(
                 path,
                 resolved,
                 of_pattern,
+                written,
             });
         };
 
@@ -891,6 +939,7 @@ struct PathWord {
 /// A web address `curl`, `wget` or `gh api` only fetches is not a path, where
 /// `names_stand` ([`egress::is_fetched_address`]).
 fn argv_path_words(
+    cwd: &Path,
     program: &str,
     args: &[String],
     handed: &[String],
@@ -899,6 +948,19 @@ fn argv_path_words(
     names_stand: bool,
 ) -> Vec<PathWord> {
     let mut words: Vec<PathWord> = Vec::new();
+    // What follows an `=` or a `:` and has a blank in it is a sentence
+    // (`-m "see: data/x.csv is wrong"`) unless a file has that name (bd-30b.12).
+    let is_sentence = |tail: &str| {
+        let tail = tail.trim_start_matches(['@', '<']);
+        tail.contains(char::is_whitespace)
+            && !tail.starts_with('~')
+            && fs::symlink_metadata(cwd.join(tail)).is_err_and(|error| {
+                matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+                )
+            })
+    };
     let mut add = |text: &str, expanded: bool| {
         let text = text.trim_start_matches(['@', '<']);
         let shaped = path_shaped(text);
@@ -957,11 +1019,15 @@ fn argv_path_words(
             // `-fdata/x.csv`, `-C/srv/data`: a short option with its value attached.
             add(attached, expanded);
         }
-        if let Some((_, value)) = word.split_once('=') {
+        if let Some((_, value)) = word.split_once('=')
+            && !is_sentence(value)
+        {
             add(value, expanded);
         }
         // `git show HEAD:data/x.csv`, `scp data/x.csv host:/tmp`, `rsync host:x .`
-        if let Some((_, tail)) = word.rsplit_once(':') {
+        if let Some((_, tail)) = word.rsplit_once(':')
+            && !is_sentence(tail)
+        {
             add(tail, expanded);
         }
         if word.contains(['\'', '"']) {
@@ -1077,12 +1143,13 @@ fn is_plain_name(text: &str) -> bool {
         })
 }
 
-/// The text between each pair of matching quotes in `word`, at most eight.
+/// The text between each pair of matching quotes in `word`, at most
+/// [`QUOTED_LITERALS_MAX`].
 fn quoted_literals(word: &str) -> Vec<&str> {
     let mut literals = Vec::new();
     let mut rest = word;
 
-    while literals.len() < 8
+    while literals.len() < QUOTED_LITERALS_MAX
         && let Some(open) = rest.find(['\'', '"'])
     {
         let quote = rest.as_bytes()[open] as char;

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::allowlist::{DirectoryScan, SafePathMatcher};
 use crate::config::{Config, DynamicArgsMode, PolicyMode};
 use crate::derived::VeilState;
-use crate::extract::PathExposure;
+use crate::extract::{DirectoryUse, PathExposure};
 use crate::packs::PackRegistry;
 use crate::spine::SpineInvocation;
 use crate::types::{
@@ -45,9 +45,9 @@ pub struct EvaluationInput {
     /// Whether a directory path stands for everything beneath it. True unless
     /// the command only names the directory without reading it as a tree.
     pub scan_directories: bool,
-    /// What the command takes from a directory stays on this machine and is not
-    /// printed: protected paths beneath it are logged, not refused (bd-30b.6).
-    pub directory_stays: bool,
+    /// What the command does with a directory. Unless it shows what is in it,
+    /// protected paths beneath it are logged, not refused (bd-30b.6, bd-30b.10).
+    pub directory_use: DirectoryUse,
     /// The path is already canonical, as the extractor leaves one it resolved,
     /// so the evaluator does not walk it again.
     pub canonical: bool,
@@ -65,7 +65,7 @@ impl EvaluationInput {
             spine_invocation: None,
             argv_command: None,
             scan_directories: true,
-            directory_stays: false,
+            directory_use: DirectoryUse::Shown,
             canonical: false,
         }
     }
@@ -89,10 +89,9 @@ impl EvaluationInput {
         self
     }
 
-    /// Says what the command does with a directory: see
-    /// [`EvaluationInput::directory_stays`].
-    pub fn with_directory_stays(mut self, stays: bool) -> Self {
-        self.directory_stays = stays;
+    /// Says what the command does with a directory.
+    pub fn with_directory_use(mut self, directory_use: DirectoryUse) -> Self {
+        self.directory_use = directory_use;
         self
     }
 }
@@ -111,7 +110,7 @@ pub struct PolicyMatchers {
 impl PolicyMatchers {
     pub fn new(config: &Config) -> Self {
         Self {
-            protected: SafePathMatcher::from_patterns(config.sensitivity.protected.iter()),
+            protected: config.sensitivity.matcher(),
             allowlist: SafePathMatcher::from_patterns(config.allowlist.safe_patterns.iter()),
             state: VeilState::from_env(),
         }
@@ -512,7 +511,7 @@ fn directory_scope_decision(
     config: &Config,
     max_entries: usize,
 ) -> Option<Decision> {
-    let matcher = SafePathMatcher::from_patterns(config.sensitivity.protected.iter());
+    let matcher = config.sensitivity.matcher();
     let registry = PackRegistry::with_built_ins();
     directory_scope_with(input, config, &matcher, &registry, max_entries)
 }
@@ -535,10 +534,10 @@ fn directory_scope_with(
         registry.classify(path, matcher.is_safe(path)).is_some()
     });
 
-    // A copy, an archive or an image build that stays here shows the agent
-    // nothing. A directory that is itself protected is refused all the same:
-    // its files would get names no rule covers.
-    if input.directory_stays
+    // A copy, an archive, an image build or an upload shows the agent nothing. A
+    // directory that is itself protected is refused all the same: its files
+    // would get names no rule covers, or leave because someone named them.
+    if input.directory_use != DirectoryUse::Shown
         && let Some(command) = input.argv_command.as_deref()
     {
         let holds = match &scan {
@@ -552,10 +551,13 @@ fn directory_scope_with(
                  it holds no protected paths"
             )),
         };
+        let verb = match input.directory_use {
+            DirectoryUse::Sent => "sends",
+            _ => "names",
+        };
         if let Some(holds) = holds {
             return Some(recorded(format!(
-                "`{command}` names {holds}; what it takes from there is neither printed nor known \
-                 to leave this machine, so this is logged"
+                "`{command}` {verb} {holds}; nothing of them is shown here, so this is logged"
             )));
         }
     }
@@ -809,6 +811,7 @@ mod tests {
         Config {
             sensitivity: SensitivityConfig {
                 protected: vec!["protected/**".to_owned()],
+                ..Default::default()
             },
             allowlist: AllowlistConfig {
                 safe_patterns: DEFAULT_SAFE_PATTERNS
@@ -1117,6 +1120,7 @@ mod tests {
         let config = Config {
             sensitivity: SensitivityConfig {
                 protected: vec!["data/clients/**".to_owned()],
+                ..Default::default()
             },
             allowlist: AllowlistConfig {
                 safe_patterns: vec!["*.json".to_owned()],
@@ -1166,6 +1170,7 @@ mod tests {
         let config = Config {
             sensitivity: SensitivityConfig {
                 protected: vec!["/tmp/home/.cmdrvl/config/**".to_owned()],
+                ..Default::default()
             },
             allowlist: AllowlistConfig {
                 safe_patterns: vec!["*.toml".to_owned()],
@@ -1214,6 +1219,7 @@ mod tests {
         let config = Config {
             sensitivity: SensitivityConfig {
                 protected: vec!["data/clients/**".to_owned()],
+                ..Default::default()
             },
             allowlist: AllowlistConfig {
                 safe_patterns: vec!["*.json".to_owned()],
@@ -1249,6 +1255,7 @@ mod tests {
         let config = Config {
             sensitivity: SensitivityConfig {
                 protected: vec!["data/clients/**".to_owned()],
+                ..Default::default()
             },
             allowlist: AllowlistConfig {
                 safe_patterns: vec!["*.csv".to_owned()],
@@ -1328,6 +1335,7 @@ mod tests {
         let config = Config {
             sensitivity: SensitivityConfig {
                 protected: vec![format!("{}/**", protected_dir.to_string_lossy())],
+                ..Default::default()
             },
             allowlist: AllowlistConfig {
                 safe_patterns: vec!["*.csv".to_owned()],
@@ -1405,6 +1413,7 @@ mod tests {
         let config = Config {
             sensitivity: SensitivityConfig {
                 protected: vec![format!("{}/**", canonical_protected.to_string_lossy())],
+                ..Default::default()
             },
             allowlist: AllowlistConfig {
                 safe_patterns: vec!["*.csv".to_owned()],

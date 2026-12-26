@@ -158,7 +158,10 @@ mod tests {
 
     fn config(protected: Vec<String>) -> Config {
         Config {
-            sensitivity: SensitivityConfig { protected },
+            sensitivity: SensitivityConfig {
+                protected,
+                ..Default::default()
+            },
             allowlist: AllowlistConfig {
                 safe_patterns: Vec::new(),
             },
