@@ -137,6 +137,42 @@ fn an_exempt_folder_is_worked_on_like_any_other() {
     assert!(wrong.is_empty(), "should be denied: {wrong:#?}");
 }
 
+/// A relative pattern names the folder in every checkout, wherever the session
+/// started, and not a folder that only shares its last name.
+#[test]
+fn a_relative_exemption_holds_in_every_checkout() {
+    let repo = Repo::new();
+    let deep = repo.root.join("work/group/shop/dbt/seeds/data/seed.csv");
+    let other = repo.root.join("work/client/dbt/seeds/data/seed.csv");
+    for file in [&deep, &other] {
+        fs::create_dir_all(file.parent().expect("a file has a directory")).expect("directory");
+        fs::write(file, "id,name\n1,x\n").expect("file");
+    }
+    let (deep, other) = (deep.display(), other.display());
+
+    let wrong = repo.wrong(
+        false,
+        &[
+            read(&deep.to_string()),
+            bash(&format!("cat {deep}")),
+            bash("cat work/group/shop/dbt/seeds/data/seed.csv"),
+            bash("cd work/group/shop/dbt/seeds && cat data/seed.csv"),
+            bash("cd work/group/shop && git status && cat dbt/seeds/data/seed.csv"),
+        ],
+    );
+    assert!(wrong.is_empty(), "should be allowed: {wrong:#?}");
+
+    let wrong = repo.wrong(
+        true,
+        &[
+            read(&other.to_string()),
+            bash(&format!("cat {other}")),
+            bash("cd work/client/dbt && cat seeds/data/seed.csv"),
+        ],
+    );
+    assert!(wrong.is_empty(), "should be denied: {wrong:#?}");
+}
+
 #[test]
 fn an_exemption_reaches_nothing_else() {
     let repo = Repo::new();
