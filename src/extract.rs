@@ -281,7 +281,7 @@ pub(crate) fn project_bash(
     let mut scripts = script::Scripts::default();
     scripts.hook = hook;
 
-    let (simple_commands, stop) = decompose::decompose_bounded(command, &env, None, false);
+    let (simple_commands, stop) = decompose::decompose_typed(command, &env);
     // A script the string writes is read as written, not as it is on disk now.
     scripts.collect_writes(&simple_commands, cwd);
     let lookup_changed = simple_commands.iter().any(|simple| simple.lookup_changed);

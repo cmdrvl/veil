@@ -23,7 +23,7 @@
 
 use super::probes as fs;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::expand::{self, Redirection, Vars, Word};
 use super::written::Author;
@@ -426,6 +426,71 @@ impl SimpleCommand {
     }
 }
 
+/// What a change to a directory that is not there is taken to do (bd-0w7). The
+/// line may make the directory first (`git clone u d && git -C d log`), or the
+/// change fails and what follows runs where it was.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Missing {
+    /// Veil does not know where what follows runs.
+    #[default]
+    Unknown,
+    Fails,
+    Exists,
+}
+
+impl Missing {
+    /// Where what follows a change from `current` to `candidate`, written as
+    /// `target`, runs. `None` when that is not known, which includes a path
+    /// that is there and is no directory, and one that goes back up (`new/..`),
+    /// since what `new` will be is not known. Nor is it for a command with a
+    /// word veil cannot resolve: `cd "$D"` names no directory called `$D`.
+    pub(super) fn directory(
+        self,
+        command: &SimpleCommand,
+        target: &Path,
+        candidate: &Path,
+        current: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let text = target.to_string_lossy();
+        if self == Self::Unknown
+            || !command.unresolved.is_empty()
+            || text.starts_with(['~', '+'])
+            || text.contains(['(', '{', '$', '`'])
+        {
+            return None;
+        }
+        let mut below_a_name = false;
+        for component in target.components() {
+            match component {
+                Component::ParentDir if below_a_name => return None,
+                Component::Normal(_) => below_a_name = true,
+                _ => {}
+            }
+        }
+
+        let mut names = Vec::new();
+        let mut there = candidate;
+        loop {
+            match fs::symlink_metadata(there) {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    names.push(there.file_name()?);
+                    there = there.parent()?;
+                }
+                Err(_) => return None,
+            }
+        }
+        let there = fs::canonicalize(there).ok()?;
+        if names.is_empty() || !fs::metadata(&there).is_ok_and(|found| found.is_dir()) {
+            return None;
+        }
+        match self {
+            Self::Fails => current.map(Path::to_path_buf),
+            _ => Some(names.iter().rev().fold(there, |path, name| path.join(name))),
+        }
+    }
+}
+
 /// Shared across one `decompose` call: the segment budget, why it stopped, and
 /// what the command string has assigned so far.
 #[derive(Default)]
@@ -439,6 +504,12 @@ pub(super) struct Run {
     pub(super) failed: bool,
     pub(super) env: ShellEnv,
     pub(super) cwd_unresolved: bool,
+    pub(super) missing: Missing,
+    /// Which directory changes after a `&&` or `||` happen in this reading, by
+    /// bit, and how many have been met. With [`Missing::Unknown`] veil does not
+    /// say where what follows one runs.
+    taken: u32,
+    met: u32,
     vars: Vars,
     assigned: Vec<String>,
     pub(super) lookup_changed: bool,
@@ -535,7 +606,68 @@ pub(super) fn decompose_bounded(
     budget: Option<std::rc::Rc<FileBudget>>,
     file: bool,
 ) -> (Vec<SimpleCommand>, Option<ShellStop>) {
-    project(command, env, budget, file, false)
+    let (commands, stop, _) = project(command, env, budget, file, false, (Missing::Unknown, 0));
+    (commands, stop)
+}
+
+/// How many directory changes that may not happen one string can have and still
+/// be read in every combination.
+const MAX_CONDITIONAL_CHANGES: u32 = 2;
+
+/// The commands of a string the agent typed. Where a command runs can depend on
+/// what happens: `a && cd d` changes directory only if `a` worked, and a
+/// directory that is not there is made by the line or the change to it fails.
+/// Such a string is read once for each way it can go, and every command is
+/// listed for each directory it may run in (bd-0w7).
+pub(super) fn decompose_typed(
+    command: &str,
+    env: &ShellEnv,
+) -> (Vec<SimpleCommand>, Option<ShellStop>) {
+    let read = |missing, taken| project(command, env, None, false, false, (missing, taken));
+    let known = |commands: &[SimpleCommand]| !commands.iter().any(|one| one.cwd_unresolved);
+
+    let (commands, stop, changes) = read(Missing::Unknown, 0);
+    if known(&commands)
+        || changes > MAX_CONDITIONAL_CHANGES
+        || !directories_are_plain(command, &commands)
+    {
+        return (commands, stop);
+    }
+
+    let mut ways: Vec<Vec<SimpleCommand>> = vec![Vec::new(); commands.len()];
+    for missing in [Missing::Fails, Missing::Exists] {
+        for taken in 0..1 << changes {
+            let (reading, _, _) = read(missing, taken);
+            if !known(&reading) || reading.len() != ways.len() {
+                return (commands, stop);
+            }
+            for (way, one) in ways.iter_mut().zip(reading) {
+                if !way.contains(&one) {
+                    way.push(one);
+                }
+            }
+        }
+    }
+    (ways.into_iter().flatten().collect(), stop)
+}
+
+/// Whether a directory that is not there is only that: nothing in the line, or
+/// in the hook's environment, looks for it elsewhere (`CDPATH`) or may make a
+/// link of its name.
+fn directories_are_plain(text: &str, commands: &[SimpleCommand]) -> bool {
+    let options = text.replace('_', "").to_ascii_lowercase();
+    std::env::var_os("CDPATH").is_none()
+        && !["cdpath", "cdable", "cdspell"]
+            .iter()
+            .any(|option| options.contains(option))
+        && !commands.iter().any(|command| {
+            command.lookup_changed
+                || command.is_opaque()
+                || command
+                    .argv
+                    .iter()
+                    .any(|word| super::command_name(word) == "ln")
+        })
 }
 
 pub(super) fn decompose_file(
@@ -545,18 +677,31 @@ pub(super) fn decompose_file(
     file: bool,
     hook: bool,
 ) -> (Vec<SimpleCommand>, Option<ShellStop>) {
-    project(command, env, Some(budget), file, hook)
+    let (commands, stop, _) = project(
+        command,
+        env,
+        Some(budget),
+        file,
+        hook,
+        (Missing::Unknown, 0),
+    );
+    (commands, stop)
 }
 
+/// `reading` is which way the string goes: see [`Run::missing`] and
+/// [`Run::taken`]. Also returns how many changes `taken` can speak for.
 fn project(
     command: &str,
     env: &ShellEnv,
     budget: Option<std::rc::Rc<FileBudget>>,
     file: bool,
     skip_assignments: bool,
-) -> (Vec<SimpleCommand>, Option<ShellStop>) {
+    reading: (Missing, u32),
+) -> (Vec<SimpleCommand>, Option<ShellStop>, u32) {
     let mut run = Run {
         skip_assignments,
+        missing: reading.0,
+        taken: reading.1,
         env: env.clone(),
         vars: Vars::bounded(command, budget.clone()),
         budget,
@@ -574,7 +719,7 @@ fn project(
         run.stop
             .get_or_insert(ShellStop::new(Stop::Syntax, "", None));
         if !run.in_script() {
-            return (vec![SimpleCommand::opaque()], run.stop);
+            return (vec![SimpleCommand::opaque()], run.stop, run.met);
         }
         // the commands that were read stay, before an opaque tail
         run.truncated = true;
@@ -600,7 +745,7 @@ fn project(
     if run.truncated {
         commands.push(SimpleCommand::opaque());
     }
-    (commands, run.stop)
+    (commands, run.stop, run.met)
 }
 
 /// Reads text the shell stores and may run later, such as a `trap` action, and
@@ -624,6 +769,9 @@ pub(super) fn read_stored_code(
         vars: Vars::bounded(text, run.budget.clone()),
         budget: run.budget.clone(),
         file: run.file,
+        missing: run.missing,
+        taken: run.taken,
+        met: run.met,
         skip_assignments: run.skip_assignments,
         ..Run::default()
     };
@@ -631,6 +779,7 @@ pub(super) fn read_stored_code(
 
     script(text, Origin::Wrapper, depth + 1, &mut stored, &mut commands);
     run.segments = stored.segments;
+    run.met = stored.met;
     if stored.truncated {
         run.truncated = true;
         run.stop = run.stop.or(stored.stop);
@@ -893,13 +1042,24 @@ fn script_body(
             continue;
         };
         command.piped_text = piped_text;
-        let next_directory = shell_directory_after(&command, &directory, run.env.home.as_deref())
-            .map(|mut next| {
-                if segment.conditional || conditional_depth > 0 || doubtful {
-                    next.unresolved = true;
-                }
-                next
-            });
+        let next_directory =
+            shell_directory_after(&command, &directory, run.env.home.as_deref(), run.missing).map(
+                |mut next| {
+                    // in a loop it may happen any number of times
+                    if conditional_depth > 0 || doubtful {
+                        next.unresolved = true;
+                    } else if segment.conditional {
+                        let happens = run.taken.checked_shr(run.met).unwrap_or(0) & 1 == 1;
+                        run.met += 1;
+                        if run.missing == Missing::Unknown {
+                            next.unresolved = true;
+                        } else if !happens {
+                            next = directory.clone();
+                        }
+                    }
+                    next
+                },
+            );
         if !run.skip_assignments {
             run.assigned
                 .extend(prefix.iter().map(|(_, value)| value.clone()));
@@ -963,6 +1123,7 @@ fn shell_directory_after(
     command: &SimpleCommand,
     current: &CwdState,
     home: Option<&str>,
+    missing: Missing,
 ) -> Option<CwdState> {
     // `2>/dev/null cd data` changes directory all the same
     let handed = command.handed_words(0);
@@ -1071,10 +1232,18 @@ fn shell_directory_after(
             path: Some(path),
             unresolved: false,
         }),
-        _ => Some(CwdState {
-            path: current.path.clone(),
-            unresolved: true,
-        }),
+        _ => Some(
+            match missing.directory(command, target, &candidate, current.path.as_deref()) {
+                Some(path) => CwdState {
+                    path: Some(path),
+                    unresolved: missing == Missing::Fails && current.unresolved,
+                },
+                None => CwdState {
+                    path: current.path.clone(),
+                    unresolved: true,
+                },
+            },
+        ),
     }
 }
 

@@ -5,13 +5,13 @@
 //! protected path is in play. These tests drive the real `veil` binary with
 //! Claude Code `PreToolUse` payloads against real files and directories.
 //!
-//! What they do not cover: a command that changes directory and then reads a
-//! relative path (bd-vyk), and a script that opens files it was never given
+//! What they do not cover: a script that opens files it was never given
 //! (bd-1bk). `find . -exec cat {} \;` in a repo whose protected file is known
 //! only to a built-in pack is bd-1si's, reopened with its own failing test.
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -615,6 +615,130 @@ fn any_command_is_blocked_where_a_protected_path_is_in_play() {
 
     // The same arguments are allowed when they resolve.
     assert_allowed(&repo, "f=notes.md; ls $f");
+}
+
+/// bd-0w7: a directory that is not there is made by the line, or the change to
+/// it fails. What follows is judged in both places and not refused outright.
+#[test]
+fn a_directory_that_is_not_there_yet_is_judged_both_ways() {
+    let repo = repo("not-there", "");
+    let elsewhere = repo.root.join("made/here");
+    let elsewhere = elsewhere.display();
+
+    for command in [
+        "git clone https://example.com/x d && git -C d log".to_owned(),
+        "git clone https://example.com/x d && cd d && git log && cat README.md".to_owned(),
+        "mkdir x && cd x && ls && cat notes.md".to_owned(),
+        "mkdir -p a/b; cd a/b; cat ../../notes.md".to_owned(),
+        "mkdir x; (cd x && cat notes.md); cat notes.md".to_owned(),
+        "make -C build all".to_owned(),
+        format!(
+            "D={elsewhere}; mkdir -p \"$D\"; cd \"$D\"; claude -p 'say hi' --model x | jq .; \
+             if [ -f marker ]; then echo yes; fi"
+        ),
+        "cd nope; cat notes.md".to_owned(),
+        "mkdir x; cd x; cat > run.sh <<'E'\ncat y.md\nE\nbash run.sh".to_owned(),
+        // a change that happens only if what is before it worked
+        "true && cd src && cat main.rs".to_owned(),
+        "git pull && cd src && cat main.rs | head && cd .. && cat notes.md".to_owned(),
+        "cd nope || cd src; cat main.rs".to_owned(),
+    ] {
+        assert_allowed(&repo, &command);
+    }
+
+    for command in [
+        "true && cd data && cat clients/holdings.csv",
+        "true && cd data/clients && cat holdings.csv",
+        "false && cd src; cat data/clients/holdings.csv",
+        "false && cd src; true && cd data; cat clients/holdings.csv",
+        "true && cd src; false && cd nope; cat ../data/clients/holdings.csv",
+        "cd nope || cd data; cat clients/holdings.csv",
+        "mkdir x; cd x; true && cd data; cat clients/holdings.csv",
+        "trap 'true && cd data && cat clients/holdings.csv' EXIT",
+        // the change fails, and the file is where the line started
+        "cd nope; cat data/clients/holdings.csv",
+        "git -C nope log; cd nope; awk 1 data/clients/holdings.csv",
+        "cd nope; cd data; cat clients/holdings.csv",
+        "cd nope; bash -c 'cat data/clients/holdings.csv'",
+        "env -C nope cat data/clients/holdings.csv",
+        // the directory is made, inside the protected one
+        "mkdir data/new && cd data/new && cat f",
+        "mkdir -p data/a/b; git -C data/a/b diff f",
+        "mkdir x; cd x; cat ../data/clients/holdings.csv",
+        "mkdir x; cd x; cat > run.sh <<'E'\ncat ../data/clients/holdings.csv\nE\nbash run.sh",
+    ] {
+        let reason = assert_denied(&repo, command);
+        assert!(
+            !reason.contains("cannot resolve"),
+            "`{command}` is refused for what it reads: {reason}"
+        );
+    }
+
+    symlink(repo.root.join("gone"), repo.root.join("dangling")).expect("dangling link");
+    // veil still does not know where these run
+    for command in [
+        // in a loop, or more of them than veil tries
+        "for i in 1 2; do true && cd ..; done; cat f",
+        "a && cd src; b && cd ..; c && cd src; cat main.rs",
+        "cd dangling; cat f",
+        "cd $UNKNOWN; cat f",
+        "cd \"$UNKNOWN\"; cat f",
+        "cd \"$UNKNOWN\" && cat f",
+        "cd \"${UNKNOWN}\"; cat f",
+        "cd \"${UNKNOWN:-nope}\"; cat f",
+        "cd x\"$UNKNOWN\"; cat f",
+        "cd \"$UNKNOWN/x\"; cat f",
+        "cd nope\"$UNKNOWN\"/x; cat f",
+        "true && cd \"$UNKNOWN\"; cat f",
+        "pushd \"$UNKNOWN\"; cat f",
+        "env -C \"$UNKNOWN\" cat f",
+        "git -C \"$UNKNOWN\" diff f",
+        "bash -c 'cd \"$UNKNOWN\"; cat f'",
+        "(cd \"$UNKNOWN\"; cat f)",
+        "cd nope/../data; cat clients/holdings.csv",
+        "cd \"$(pwd)/x\"; cat f",
+        "CDPATH=data; cd clients; cat holdings.csv",
+        "ln -s /srv/d y; cd y; cat f",
+        "cd notes.md; cat f",
+        "cd - ; cat f",
+    ] {
+        assert_denied(&repo, command);
+    }
+}
+
+/// Going into a directory the line makes and reading a file there hides nothing
+/// that naming the file from outside would have shown.
+#[test]
+fn a_directory_the_line_makes_is_judged_as_its_path_is() {
+    let repo = repo("made-from", "");
+    let mut hidden = Vec::new();
+
+    for (makes, file) in [
+        ("cp -r data/clients d", "holdings.csv"),
+        ("cp -r data d", "clients/holdings.csv"),
+        ("mv data d", "clients/holdings.csv"),
+        ("mv data/clients d", "holdings.csv"),
+        ("mkdir d; cp data/clients/holdings.csv d/", "holdings.csv"),
+        ("mkdir d; cp data/clients/holdings.csv d/f", "f"),
+        ("mkdir d; cat data/clients/holdings.csv > d/f", "f"),
+        ("rsync -a data/ d/", "clients/holdings.csv"),
+        ("ditto data d", "clients/holdings.csv"),
+        ("cp -r . d", "data/clients/holdings.csv"),
+        ("git clone . d", "data/clients/holdings.csv"),
+        ("git worktree add d", "data/clients/holdings.csv"),
+        ("mkdir d; tar xf d.tar -C d", "data/clients/holdings.csv"),
+        ("ln -s data d", "clients/holdings.csv"),
+        ("mkdir d", "../data/clients/holdings.csv"),
+    ] {
+        for then in ["; ", " && "] {
+            let inside = bash(&repo, &format!("{makes}{then}cd d{then}cat {file}"));
+            let named = bash(&repo, &format!("{makes}{then}cat d/{file}"));
+            if named.denied() && !inside.denied() {
+                hidden.push(format!("{makes}{then}cd d{then}cat {file}"));
+            }
+        }
+    }
+    assert!(hidden.is_empty(), "a `cd` hides what is read: {hidden:#?}");
 }
 
 #[test]

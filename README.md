@@ -580,10 +580,10 @@ no others. It does not cover:
 `find data -exec cat {} \;` is treated as a content read of `data`, because the
 files `{}` stands for are unknown; `-name`, `-type` and `-prune` filters are not
 honored, so it is denied if `data` holds anything protected. What veil does not
-follow: some scripts piped into a shell (see [Piped Scripts](#piped-scripts)), a
-`cd` earlier in the line (paths resolve against the directory the hook started
-in), and programs that run a command but are not in the list above (`docker
-exec`, `ssh host cmd`, `git grep`). Those are allowed today. A script file an
+follow: some scripts piped into a shell (see [Piped Scripts](#piped-scripts)) and
+programs that run a command but are not in the list above (`docker exec`,
+`ssh host cmd`, `git grep`). Those are allowed today. A `cd` earlier in the line
+is followed; see [Changing Directory](#changing-directory). A script file an
 interpreter is asked to run is read; see
 [Script Files](#script-files). Variables, `$( )` results, what `xargs` reads,
 command text veil cannot parse and anything past the 64th command of one line
@@ -733,8 +733,22 @@ Limits to know about:
   quoted literal that holds more than the path (`"cat data/x.csv"`). What a
   shell expands (`cat $f`) and what `xargs` reads are covered by the
   dynamic-argument stance below.
-- A `cd` earlier in the line is not followed; paths resolve against the
-  directory the hook started in.
+
+### Changing Directory
+
+`cd`, `pushd`, `git -C`, `make -C` and `env -C` are followed: in
+`cd data && cat x.csv` the file is `data/x.csv`. Where a line may run in more
+than one place, each command is judged in every one of them, and one refusal is
+enough:
+
+- `a && cd src && cat main.rs` changes directory only if `a` worked;
+- `git clone URL d && cd d && cat README.md` names a directory that is not there
+  yet: the line makes it, or the `cd` fails and the rest runs where it was.
+
+Where veil cannot tell, a command that reads or sends files is refused: after
+`cd $UNKNOWN`, `cd -` or `popd`, after a `cd` in a loop or an `if`, in a line with
+more than two that may not happen, and, if a directory is not there, in a line
+that uses `ln` or `CDPATH`.
 
 ### Redirected Writes
 
@@ -1013,7 +1027,7 @@ in part (an entry it cannot resolve, `L+=( )`, `L[1]=x`, an index such as
 well. Any other name is trusted only when it is assigned
 once in the command string. A name that is assigned twice, appended to (`+=`), or
 set by `read`, `select`, `mapfile`, `getopts`, `printf -v` or a `for` with no list
-is unknown, and `$PWD` is unknown after a `cd`. An unresolved word is then
+is unknown, and `$PWD` is unknown after a `cd` veil cannot follow. An unresolved word is then
 judged by what the command is:
 
 - A reader (`cat`, `head`, `tail`, `less`, `bat`, the grep family), a content
@@ -1072,9 +1086,7 @@ An `export` (or `declare -x`) of a protected path is judged as naming it: the
 value reaches every program after it, and veil does not read what they do with it.
 
 What this does not do: a path handed to one program through a prefix assignment
-(`F=data/x.csv ./run.sh`) is not followed into that program; `cd` earlier in the
-line is not followed, so `cd data && cat $f` resolves against the starting
-directory; a script that computes its own paths is not read; `find . -exec cat {}
+(`F=data/x.csv ./run.sh`) is not followed into that program; a script that computes its own paths is not read; `find . -exec cat {}
 \;` and `grep -r` of a directory holding only a pack-recognised file such as
 `.env` are allowed (see the directory-scope note above); and a `$VAR` set in the
 caller's environment before the hook runs is unknown, so `cat $HOME_FILE` is

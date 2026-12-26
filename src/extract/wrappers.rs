@@ -17,7 +17,7 @@ use super::probes as fs;
 use std::path::Path;
 
 use super::decompose::{
-    MAX_DEPTH, Origin, Run, STDIN_ARGUMENTS, SimpleCommand, emit, read_stored_code,
+    MAX_DEPTH, Missing, Origin, Run, STDIN_ARGUMENTS, SimpleCommand, emit, read_stored_code,
     read_variable_code, script,
 };
 use super::{InterpreterKind, command_name, lookup, script as scripts};
@@ -583,7 +583,7 @@ fn expand_inner(command: SimpleCommand, depth: usize, run: &mut Run, out: &mut V
             Step::Done => {
                 let directories = native_directory_targets(&words);
                 for directory in directories {
-                    set_directory(&mut command, &directory);
+                    set_directory(&mut command, &directory, run.missing);
                 }
                 break;
             }
@@ -598,7 +598,7 @@ fn expand_inner(command: SimpleCommand, depth: usize, run: &mut Run, out: &mut V
                     command.unresolved.push(STDIN_ARGUMENTS.to_owned());
                 }
                 if let Some(directory) = directory {
-                    set_directory(&mut command, &directory);
+                    set_directory(&mut command, &directory, run.missing);
                     run.env.cwd = command.cwd.clone();
                     run.cwd_unresolved = command.cwd_unresolved;
                 }
@@ -617,7 +617,7 @@ fn expand_inner(command: SimpleCommand, depth: usize, run: &mut Run, out: &mut V
                 start = 0;
                 command.origin = Origin::Wrapper;
                 if let Some(directory) = directory {
-                    set_directory(&mut command, &directory);
+                    set_directory(&mut command, &directory, run.missing);
                     run.env.cwd = command.cwd.clone();
                     run.cwd_unresolved = command.cwd_unresolved;
                 }
@@ -999,7 +999,7 @@ fn env_step(args: &[String]) -> Step {
     finish_with_directory(1, i, args.len(), false, directory)
 }
 
-fn set_directory(command: &mut SimpleCommand, target: &str) {
+fn set_directory(command: &mut SimpleCommand, target: &str, missing: Missing) {
     let dynamic = command
         .unresolved
         .iter()
@@ -1027,7 +1027,13 @@ fn set_directory(command: &mut SimpleCommand, target: &str) {
             command.cwd = Some(path);
             command.cwd_unresolved = false;
         }
-        _ => command.cwd_unresolved = true,
+        _ => match missing.directory(command, target, &candidate, command.cwd.as_deref()) {
+            Some(path) => {
+                command.cwd = Some(path);
+                command.cwd_unresolved &= missing == Missing::Fails;
+            }
+            None => command.cwd_unresolved = true,
+        },
     }
 }
 
