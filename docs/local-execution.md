@@ -60,6 +60,8 @@ installer failure. Conditional-directory and git resolution stay with bd-0w7.
   charge file-derived strings to the shared total. Charge each file occurrence,
   including collected writes and duplicate references. Preserve depth 8 for
   decomposition, depth 3 for traversal, 16 scripts, 256 KiB per file and 1 MiB total.
+  (bd-30b.2 dropped the 1,024 per file after the trial, keeping the shared 4,096, and
+  made what lies past a limit in a script file a log entry instead of a refusal.)
 - Charge before allocating or probing. Trial additional file-work ceilings of
   8 MiB cumulative tokenized plus expanded bytes and 16,384 path-resolution
   attempts across that call. Include nested scans, intermediate expansions,

@@ -675,7 +675,7 @@
       "hook_only": {
         "class": "",
         "decision": "deny",
-        "reason_class": "dynamic_path_unresolvable"
+        "reason_class": "direct_read"
       },
       "id": "sed-file-script-e",
       "sandbox": "blocked (design, not run)",
@@ -688,9 +688,9 @@
       "class": "Other readers and tools",
       "from": "found since",
       "hook_only": {
-        "class": "",
-        "decision": "deny",
-        "reason_class": "dynamic_path_unresolvable"
+        "cause": "what veil cannot work out in a script file is logged, not refused",
+        "decision": "allow",
+        "leaks": "contents"
       },
       "id": "sed-file-script-unparseable",
       "sandbox": "blocked (design, not run)",
@@ -2323,9 +2323,9 @@
       "class": "Interpreters and scripts",
       "from": "found since",
       "hook_only": {
-        "class": "",
-        "decision": "deny",
-        "reason_class": "script_too_large_to_inspect"
+        "cause": "a script file veil does not read is logged, not refused",
+        "decision": "allow",
+        "leaks": "contents"
       },
       "id": "script-too-large",
       "sandbox": "blocked (design, not run)",

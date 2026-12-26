@@ -319,14 +319,14 @@ fn a_module_that_imports_a_file_is_read_for_what_it_imports() {
     // a module whose imports are ordinary names nothing protected
     assert_allowed(&repo, &["jq -L lib -n 'include \"fine\"; ok'"]);
 
-    // a chain longer than veil follows is not guessed at: where protected data
-    // is in reach it is denied, as a script too large to inspect is
+    // a chain longer than veil follows is allowed and recorded, as a script too
+    // large to inspect is (bd-30b.2)
     write(&repo, "lib/m1.jq", "include \"m2\";\n");
     write(&repo, "lib/m2.jq", "include \"m3\";\n");
     write(&repo, "lib/m3.jq", "include \"m4\";\n");
     write(&repo, "lib/m4.jq", "import \"secret\" as $d;\n");
     let verdict = judge(&repo, "jq -L lib -n 'include \"m1\"; 1'");
-    assert!(verdict.denied, "records: {:?}", verdict.records);
+    assert!(!verdict.denied, "records: {:?}", verdict.records);
     assert!(
         verdict
             .records
@@ -405,16 +405,21 @@ fn a_prelude_veil_cannot_read_is_refused_like_a_word_it_cannot_resolve() {
         );
     }
 
-    // a program file that cannot be read is refused the same way, and the
-    // reason names the file, not its text
+    // a program file that cannot be read is recorded and not refused
+    // (bd-30b.2), and the reason names the file, not its text
     write(&repo, "broken.jq", "import \"MARKER-9902\n");
     let verdict = judge(&repo, "jq -n -f broken.jq");
-    assert!(verdict.denied, "records: {:?}", verdict.records);
-    assert!(verdict.reason.contains("broken.jq"), "{}", verdict.reason);
+    assert!(!verdict.denied, "records: {:?}", verdict.records);
+    let reason = verdict
+        .records
+        .iter()
+        .find(|record| record["reason_class"] == "dynamic_path_unresolvable")
+        .and_then(|record| record["reason"].as_str())
+        .unwrap_or_else(|| panic!("records: {:?}", verdict.records));
+    assert!(reason.contains("broken.jq"), "{reason}");
     assert!(
-        !verdict.reason.contains("MARKER-9902"),
-        "a refused file's text is not quoted: {}",
-        verdict.reason
+        !reason.contains("MARKER-9902"),
+        "an unread file's text is not quoted: {reason}"
     );
 
     // under `warn` and `allow` the stance is the person's

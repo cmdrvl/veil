@@ -580,12 +580,14 @@ pub(crate) enum DynamicReason {
 
 /// The decision for a command with an argument veil cannot resolve to a path,
 /// under `[policy] dynamic_args`. `None` when the mode is `allow`. `what`
-/// describes the argument; `program` is the command it was given to.
+/// describes the argument; `program` is the command it was given to. The mode
+/// is for what was typed: `in_file`, it is logged (bd-30b.2).
 pub(crate) fn dynamic_args_decision(
     config: &Config,
     program: &str,
     what: &str,
     why: DynamicReason,
+    in_file: bool,
 ) -> Option<Decision> {
     let cause = match why {
         DynamicReason::Strict => format!(
@@ -609,6 +611,9 @@ pub(crate) fn dynamic_args_decision(
                 .to_owned()
         }
     };
+    if in_file {
+        return (config.policy.dynamic_args != DynamicArgsMode::Allow).then(|| logged(&cause));
+    }
     let cause = format!("{cause} {}", InformationLabel::Protected.annotation());
 
     match config.policy.dynamic_args {
@@ -628,6 +633,23 @@ pub(crate) fn dynamic_args_decision(
             format!("{cause}; blocked by policy default"),
             DYNAMIC_ARGS_REMEDIATION,
         )),
+    }
+}
+
+/// The decision for what veil cannot work out in a script file: allowed, with
+/// the reason in the audit log. A script file is refused only for a protected
+/// path veil finds in it (bd-30b.2).
+pub(crate) fn logged(cause: &str) -> Decision {
+    Decision {
+        action: DecisionAction::Allow,
+        label: InformationLabel::Public,
+        clearance: Clearance::Derived,
+        reason: Some(format!(
+            "{cause}; a script file is refused only for a protected path veil finds in it, so this is logged"
+        )),
+        severity: None,
+        confidence: None,
+        remediation: None,
     }
 }
 

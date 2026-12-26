@@ -23,9 +23,11 @@
 //!
 //! This is best effort, and the remediation says so. A script that builds a path
 //! at run time, takes it from the environment or a file, or imports a module
-//! that does, is not seen; only an OS sandbox is airtight. A script larger than
-//! [`SCRIPT_LIMIT`], or the 17th script of one command, is not read: it is denied
-//! where a protected path is in reach, and allowed with a record where none is.
+//! that does, is not seen; only an OS sandbox is airtight. A script file is
+//! refused only for a protected path found in it. What veil cannot work out in
+//! one, or does not read (a script larger than [`SCRIPT_LIMIT`], the 17th script
+//! of one command), is logged; what the command string itself writes is typed
+//! text and held to the stricter rules for it (bd-30b.2, [`Author`]).
 
 use super::probes as fs;
 use std::collections::{HashMap, HashSet};
@@ -38,7 +40,7 @@ use super::{
     command_name, exec, extract_interpreter_script_paths, home_directory, ignorable_system_path,
     interpreter_kind, is_plain_name, jq, lexical_path, normalize_candidates, path_shaped, sed,
     strip_redirection_words,
-    written::{Writes, Written},
+    written::{Author, Written},
 };
 
 /// The largest script veil reads, in bytes.
@@ -72,7 +74,13 @@ pub(super) struct Scripts {
 impl Scripts {
     /// The writes of `commands`, which the scripts they run are read against.
     pub(super) fn collect_writes(&mut self, commands: &[SimpleCommand], cwd: &Path) {
-        self.written.collect(commands, cwd);
+        self.written.collect(commands, cwd, self.budget.author());
+    }
+
+    /// Whether what veil cannot work out in the text being read is a script
+    /// file's, not the command string's (bd-30b.2).
+    fn in_file(&self) -> bool {
+        self.budget.author() == Author::File
     }
 }
 
@@ -97,7 +105,7 @@ pub(super) fn inspect(
     out: &mut Vec<CommandExtraction>,
 ) {
     for run in sed_scripts(command, cwd, scripts) {
-        inspect_sed(&run, cwd, depth, scripts, out);
+        inspect_sed(&run, cwd, env, depth, scripts, out);
     }
     inspect_jq(command, cwd, depth, scripts, out);
     inspect_inline(command, cwd, env, depth, scripts, out);
@@ -106,26 +114,18 @@ pub(super) fn inspect(
     let Some(run) = find_script(command, cwd, scripts) else {
         return;
     };
-    let (path, contents) = read_script(&run.path, run.kind, depth, scripts);
-    let source = |unread: Option<String>| ScriptSource {
-        name: run.name.clone(),
-        path: fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
-        run_in: cwd.to_path_buf(),
-        unread,
-    };
+    let read = read_script(&run.path, run.kind, depth, scripts);
 
-    match contents {
-        Contents::Nothing => {}
-        Contents::Unread(why) => out.push(extraction(&run.program, &run.name, source(Some(why)))),
-        Contents::Computed => out.push(computed(&run.program, &run.name, source(None))),
-        Contents::Text(text) if run.kind == InterpreterKind::Shell => {
-            shell_commands(&text, &source(None), env, depth, scripts, out, true);
-        }
-        Contents::Text(text) => {
-            let source = source(None);
+    if let Some((text, author)) = &read.text {
+        let source = read.source(&run.name, cwd);
+        let outer = scripts.budget.enter(*author);
+
+        if run.kind == InterpreterKind::Shell {
+            shell_commands(text, &source, env, depth, scripts, out, true);
+        } else {
             let candidates =
-                normalize_candidates(extract_interpreter_script_paths(run.kind, &text), cwd);
-            let argv_paths = path_words(run.kind, &text, &candidates, cwd);
+                normalize_candidates(extract_interpreter_script_paths(run.kind, text), cwd);
+            let argv_paths = path_words(run.kind, text, &candidates, cwd);
             let mut found = extraction(&run.program, &run.name, source.clone());
 
             if !candidates.is_empty() {
@@ -138,12 +138,14 @@ pub(super) fn inspect(
 
             // the commands the file hands to the shell, as if they were typed (bd-5iy)
             if let Some(language) = language_of(run.kind) {
-                for line in exec::find(language, &text).commands {
+                for line in exec::find(language, text).commands {
                     shell_commands(&line, &source, env, depth, scripts, out, false);
                 }
             }
         }
+        scripts.budget.enter(outer);
     }
+    read.report_unknown(&run.program, &run.name, cwd, out);
 }
 
 fn language_of(kind: InterpreterKind) -> Option<exec::Language> {
@@ -224,6 +226,7 @@ fn inspect_inline(
 
             found.origin = Origin::Wrapper;
             found.opaque = true;
+            found.in_file = scripts.in_file();
             out.push(found);
         }
         return;
@@ -267,6 +270,7 @@ fn typed_commands(
         // run by the interpreter, as `sh -c` runs its string. Text veil cannot
         // analyse comes back opaque from `command_extraction`.
         found.origin = Origin::Wrapper;
+        found.in_file = scripts.in_file();
         if found.opaque {
             found.shell_stop = stop;
         }
@@ -309,33 +313,24 @@ fn inspect_awk(
     }
 
     for name in names.into_iter().filter(|name| usable(name)) {
-        let (path, contents) =
-            read_script(&locate(&name, cwd), InterpreterKind::Shell, depth, scripts);
-        let source = |unread: Option<String>| ScriptSource {
-            name: name.clone(),
-            path: fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
-            run_in: cwd.to_path_buf(),
-            unread,
-        };
+        let read = read_script(&locate(&name, cwd), InterpreterKind::Shell, depth, scripts);
 
-        match contents {
-            Contents::Nothing => {}
-            Contents::Unread(why) => out.push(extraction(program, &name, source(Some(why)))),
-            Contents::Computed => out.push(computed(program, &name, source(None))),
-            Contents::Text(text) => {
-                let source = source(None);
-                let mut found = extraction(program, &name, source.clone());
+        if let Some((text, author)) = &read.text {
+            let source = read.source(&name, cwd);
+            let outer = scripts.budget.enter(*author);
+            let mut found = extraction(program, &name, source.clone());
 
-                // awk's strings are the double-quoted kind, and `#` starts a comment
-                found.argv_paths = path_words(InterpreterKind::Perl, &text, &[], cwd);
-                found.argv_exposure = PathExposure::ReadsContents;
-                out.push(found);
+            // awk's strings are the double-quoted kind, and `#` starts a comment
+            found.argv_paths = path_words(InterpreterKind::Perl, text, &[], cwd);
+            found.argv_exposure = PathExposure::ReadsContents;
+            out.push(found);
 
-                for line in exec::find(exec::Language::Awk, &text).commands {
-                    shell_commands(&line, &source, env, depth, scripts, out, false);
-                }
+            for line in exec::find(exec::Language::Awk, text).commands {
+                shell_commands(&line, &source, env, depth, scripts, out, false);
             }
+            scripts.budget.enter(outer);
         }
+        read.report_unknown(program, &name, cwd, out);
     }
 }
 
@@ -365,9 +360,12 @@ fn shell_commands(
         file,
         scripts.hook,
     );
-    scripts
-        .written
-        .collect_bounded(&commands, cwd, Some(&scripts.budget));
+    scripts.written.collect_bounded(
+        &commands,
+        cwd,
+        scripts.budget.author(),
+        Some(&scripts.budget),
+    );
     let stop = stop.or_else(|| {
         scripts
             .budget
@@ -405,6 +403,7 @@ fn shell_commands(
             has_tail = true;
         }
         found.dynamic_strict = false;
+        found.in_file = scripts.in_file();
         out.push(found);
 
         if !inner.is_opaque() {
@@ -416,6 +415,7 @@ fn shell_commands(
         found.origin = Origin::Script;
         found.script = Some(source.clone());
         found.shell_stop = Some(stop);
+        found.in_file = scripts.in_file();
         out.push(found);
     }
 }
@@ -473,53 +473,53 @@ fn sed_scripts(command: &SimpleCommand, cwd: &Path, scripts: &Scripts) -> Vec<Se
 
 /// What a sed script file names, as the commands a script on the command line
 /// would be judged: `r` and `R` are direct reads, `w`, `W` and the `w` flag are
-/// named paths. A file veil cannot parse, or one that runs a command (`e`), is as
-/// opaque as a word it cannot resolve, and the dynamic-argument stance decides.
+/// named paths, and a command `e` spells out is one the script runs. A file veil
+/// cannot parse, or one that runs a command, is as opaque as a word it cannot
+/// resolve.
 fn inspect_sed(
     run: &SedRun,
     cwd: &Path,
+    env: &ShellEnv,
     depth: usize,
     scripts: &mut Scripts,
     out: &mut Vec<CommandExtraction>,
 ) {
     // a sed script is a plain file: only Python runs a directory
-    let (path, contents) = read_script(&run.path, InterpreterKind::Shell, depth, scripts);
-    let source = |unread: Option<String>| ScriptSource {
-        name: run.name.clone(),
-        path: fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
-        run_in: cwd.to_path_buf(),
-        unread,
-    };
+    let read = read_script(&run.path, InterpreterKind::Shell, depth, scripts);
 
-    match contents {
-        Contents::Nothing => {}
-        Contents::Unread(why) => out.push(extraction(&run.program, &run.name, source(Some(why)))),
-        Contents::Computed => out.push(computed(&run.program, &run.name, source(None))),
-        Contents::Text(text) => {
-            let named = sed::file_script_files(&text);
-            let mut found = extraction(&run.program, &run.name, source(None));
+    if let Some((text, author)) = &read.text {
+        let named = sed::file_script_files(text);
+        let source = read.source(&run.name, cwd);
+        let mut found = extraction(&run.program, &run.name, source.clone());
 
-            found.candidates = normalize_candidates(named.reads, cwd);
-            if !found.candidates.is_empty() {
-                found.exposure = PathExposure::ReadsContents;
-            }
-            found.config_writes = super::config_writes::script_file_writes(
-                &named.writes,
-                cwd,
-                super::home_directory().as_deref(),
-            );
-            found.argv_paths = named_paths(&named.writes, cwd);
-            found.argv_exposure = PathExposure::ReadsContents;
-            if named.refused.is_some() {
-                // Said in the reason as the script file: its text is not shown.
-                found
-                    .unresolved
-                    .push(format!("the sed script in {}", run.name));
-                found.dynamic_strict = true;
-            }
-            out.push(found);
+        found.candidates = normalize_candidates(named.reads, cwd);
+        if !found.candidates.is_empty() {
+            found.exposure = PathExposure::ReadsContents;
         }
+        found.config_writes = super::config_writes::script_file_writes(
+            &named.writes,
+            cwd,
+            super::home_directory().as_deref(),
+        );
+        found.argv_paths = named_paths(&named.writes, cwd);
+        found.argv_exposure = PathExposure::ReadsContents;
+        if named.refused.is_some() {
+            // Said in the reason as the script file: its text is not shown.
+            found
+                .unresolved
+                .push(format!("the sed script in {}", run.name));
+            found.dynamic_strict = true;
+            found.in_file = *author == Author::File;
+        }
+        out.push(found);
+
+        let outer = scripts.budget.enter(*author);
+        for line in named.commands.iter().filter(|line| !line.is_empty()) {
+            shell_commands(line, &source, env, depth, scripts, out, false);
+        }
+        scripts.budget.enter(outer);
     }
+    read.report_unknown(&run.program, &run.name, cwd, out);
 }
 
 /// A jq file whose imports are read: the program file of `-f`, or a module an
@@ -589,69 +589,60 @@ fn inspect_jq(
             continue;
         }
 
-        let (path, contents) = read_script(
+        let read = read_script(
             &located,
             InterpreterKind::Shell,
             depth + file.level,
             scripts,
         );
-        let source = |unread: Option<String>| ScriptSource {
-            name: file.name.clone(),
-            path: fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
-            run_in: cwd.to_path_buf(),
-            unread,
-        };
 
-        match contents {
-            Contents::Nothing => {}
-            Contents::Unread(why) => out.push(extraction(program, &file.name, source(Some(why)))),
-            Contents::Computed => out.push(computed(program, &file.name, source(None))),
-            Contents::Text(text) => {
-                let found = jq::prelude(&text);
-                // The imports of a file are searched from the working directory
-                // and the `-L` directories; its own directory is the base of a
-                // relative `search`.
-                let directory = match file.name.rsplit_once('/') {
-                    Some(("", _)) => "/",
-                    Some((directory, _)) => directory,
-                    None => ".",
-                };
-                let mut named: Vec<String> = Vec::new();
-                for import in &found.imports {
-                    named.extend(jq::candidates(
-                        import,
-                        &line.libraries,
-                        directory,
-                        home.as_deref(),
-                    ));
-                }
+        if let Some((text, author)) = &read.text {
+            let found = jq::prelude(text);
+            // The imports of a file are searched from the working directory
+            // and the `-L` directories; its own directory is the base of a
+            // relative `search`.
+            let directory = match file.name.rsplit_once('/') {
+                Some(("", _)) => "/",
+                Some((directory, _)) => directory,
+                None => ".",
+            };
+            let mut named: Vec<String> = Vec::new();
+            for import in &found.imports {
+                named.extend(jq::candidates(
+                    import,
+                    &line.libraries,
+                    directory,
+                    home.as_deref(),
+                ));
+            }
 
-                let mut extracted = extraction(program, &file.name, source(None));
-                extracted.argv_paths = named_paths(&named, cwd);
-                extracted.argv_exposure = PathExposure::ReadsContents;
-                if found.refused {
-                    // Said in the reason as the file: its text is not shown.
-                    extracted
-                        .unresolved
-                        .push(format!("the jq program in {}", file.name));
-                    extracted.dynamic_strict = true;
-                }
-                out.push(extracted);
+            let mut extracted = extraction(program, &file.name, read.source(&file.name, cwd));
+            extracted.argv_paths = named_paths(&named, cwd);
+            extracted.argv_exposure = PathExposure::ReadsContents;
+            if found.refused {
+                // Said in the reason as the file: its text is not shown.
+                extracted
+                    .unresolved
+                    .push(format!("the jq program in {}", file.name));
+                extracted.dynamic_strict = true;
+                extracted.in_file = *author == Author::File;
+            }
+            out.push(extracted);
 
-                if queue.len() < MAX_JQ_QUEUE {
-                    let modules = jq::module_candidates(
-                        &found.imports,
-                        &line.libraries,
-                        directory,
-                        home.as_deref(),
-                    );
-                    queue.extend(modules.into_iter().map(|name| JqFile {
-                        name,
-                        level: file.level + 1,
-                    }));
-                }
+            if queue.len() < MAX_JQ_QUEUE {
+                let modules = jq::module_candidates(
+                    &found.imports,
+                    &line.libraries,
+                    directory,
+                    home.as_deref(),
+                );
+                queue.extend(modules.into_iter().map(|name| JqFile {
+                    name,
+                    level: file.level + 1,
+                }));
             }
         }
+        read.report_unknown(program, &file.name, cwd, out);
     }
 }
 
@@ -696,6 +687,7 @@ fn extraction(program: &str, name: &str, source: ScriptSource) -> CommandExtract
         cwd_unresolved: false,
         opaque: false,
         shell_stop: None,
+        in_file: false,
         dynamic_strict: false,
         assigned_paths: Vec::new(),
         egress: false,
@@ -707,15 +699,19 @@ fn extraction(program: &str, name: &str, source: ScriptSource) -> CommandExtract
     }
 }
 
-/// An extraction for a script the command string writes with text veil cannot
-/// see (bd-4uy): it is run, and what it reads is not known, as for a word veil
-/// cannot resolve. The dynamic-argument stance decides.
-fn computed(program: &str, name: &str, source: ScriptSource) -> CommandExtraction {
+/// An extraction for a script that is written with text veil cannot see
+/// (bd-4uy): it is run, and what it reads is not known, as for a word veil
+/// cannot resolve. The dynamic-argument stance decides when the command string
+/// writes it.
+fn computed(program: &str, name: &str, source: ScriptSource, author: Author) -> CommandExtraction {
     let mut found = extraction(program, name, source);
 
-    found.unresolved.push(format!(
-        "{name}, a script this command string writes with text veil cannot see"
-    ));
+    found.in_file = author == Author::File;
+    found.unresolved.push(if found.in_file {
+        format!("{name}, which a script may write first with text veil cannot see")
+    } else {
+        format!("{name}, a script this command string writes with text veil cannot see")
+    });
     found.dynamic_strict = true;
     found
 }
@@ -769,8 +765,8 @@ fn find_script(command: &SimpleCommand, cwd: &Path, scripts: &Scripts) -> Option
         shebang_kind_in(&path, &scripts.written).or_else(|| {
             // text veil cannot see has no first line to read: run by name, it is
             // a script whose text is unknown
-            (scripts.written.find(&path, fs::metadata(&path).is_ok()) == Writes::Computed)
-                .then_some(InterpreterKind::Shell)
+            let writes = scripts.written.find(&path, fs::metadata(&path).is_ok());
+            (writes.unseen.is_some() || writes.guess.is_some()).then_some(InterpreterKind::Shell)
         })
     } else {
         None
@@ -1096,64 +1092,121 @@ fn program_of_line(line: &str) -> Option<String> {
 
 // ---- reading it -------------------------------------------------------------
 
+/// A script file as it is on disk.
 enum Contents {
     Text(String),
     /// A script that is there and that veil did not read; why.
     Unread(String),
-    /// The command string writes the file with text veil cannot see (bd-4uy).
-    Computed,
     /// Not a file veil reads: nothing by that name, a pipe, a directory.
     Nothing,
+}
+
+/// What veil knows of a script a command runs. The text and what is unknown go
+/// side by side: a protected path in the part veil read is still one the script
+/// names, whatever the rest holds.
+#[derive(Debug, Default)]
+struct Reading {
+    path: PathBuf,
+    text: Option<(String, Author)>,
+    /// Parts veil did not read, and why.
+    unread: Vec<(String, Author)>,
+    /// The file is written with text veil cannot see (bd-4uy), or may be.
+    computed: Option<Author>,
+}
+
+impl Reading {
+    fn source(&self, name: &str, cwd: &Path) -> ScriptSource {
+        ScriptSource {
+            name: name.to_owned(),
+            path: fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone()),
+            run_in: cwd.to_path_buf(),
+            unread: None,
+        }
+    }
+
+    /// Adds to `out` what `program`, which runs the script as `name`, runs that
+    /// veil does not know.
+    fn report_unknown(
+        self,
+        program: &str,
+        name: &str,
+        cwd: &Path,
+        out: &mut Vec<CommandExtraction>,
+    ) {
+        if self.unread.is_empty() && self.computed.is_none() {
+            return;
+        }
+        let source = self.source(name, cwd);
+
+        for (why, author) in self.unread {
+            let mut found = extraction(program, name, source.clone());
+            found.in_file = author == Author::File;
+            found.script = Some(ScriptSource {
+                unread: Some(why),
+                ..source.clone()
+            });
+            out.push(found);
+        }
+        if let Some(author) = self.computed {
+            out.push(computed(program, name, source, author));
+        }
+    }
 }
 
 /// A script as it will be when the command runs it: the text on disk, and the text
 /// the command string writes to the file before it runs it. Both are read, since
 /// the write may not happen (`false && printf ... > x`), or may come after a run
-/// in a loop. A file the string writes with text veil cannot see is
-/// [`Contents::Computed`].
-fn read_script(
-    path: &Path,
-    kind: InterpreterKind,
-    depth: usize,
-    scripts: &mut Scripts,
-) -> (PathBuf, Contents) {
+/// in a loop.
+fn read_script(path: &Path, kind: InterpreterKind, depth: usize, scripts: &mut Scripts) -> Reading {
     let (path, contents) = read_file(path, kind, depth, scripts);
     let on_disk = !matches!(contents, Contents::Nothing);
+    let writes = scripts.written.find(&path, on_disk);
+    let mut found = Reading {
+        path,
+        // Only a run that was typed is held to a guess about which file a typed
+        // command wrote: `bash build.sh >"$LOG"` runs what the build makes.
+        computed: writes.unseen.max(
+            writes
+                .guess
+                .map(|author| author.min(scripts.budget.author())),
+        ),
+        ..Reading::default()
+    };
 
-    match scripts.written.find(&path, on_disk) {
-        Writes::Untouched => (path, contents),
-        Writes::Computed => (path, Contents::Computed),
-        Writes::Text(written) => {
-            let (mut text, counted) = match contents {
-                Contents::Text(text) => (text, true),
-                Contents::Nothing => (String::new(), false),
-                other => return (path, other),
-            };
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            let before = text.len() as u64;
-            text.push_str(&written);
-
-            let size = text.len() as u64;
-            if size > SCRIPT_LIMIT {
-                return (path, Contents::Unread(too_large(size)));
-            }
-            // the disk text was counted when it was read
-            let added = size - before;
-            if !counted {
-                if depth >= MAX_DEPTH
-                    || scripts.read >= MAX_SCRIPTS
-                    || scripts.bytes + size > MAX_SCRIPT_BYTES
-                {
-                    return (path, Contents::Unread(beyond_followed()));
-                }
-                scripts.read += 1;
-            }
-            scripts.bytes += added;
-            (path, Contents::Text(text))
-        }
+    match contents {
+        Contents::Text(text) => found.text = Some((text, Author::File)),
+        Contents::Unread(why) => found.unread.push((why, Author::File)),
+        Contents::Nothing => {}
     }
+    let Some((written, author)) = writes.text else {
+        return found;
+    };
+
+    let on_disk = found.text.as_ref().map_or("", |(text, _)| text);
+    let gap = if on_disk.is_empty() || on_disk.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let size = (on_disk.len() + gap.len() + written.len()) as u64;
+    if size > SCRIPT_LIMIT {
+        found.unread.push((too_large(size), author));
+        return found;
+    }
+    // the text on disk was counted when it was read
+    if found.text.is_none() {
+        if depth >= MAX_DEPTH
+            || scripts.read >= MAX_SCRIPTS
+            || scripts.bytes + size > MAX_SCRIPT_BYTES
+        {
+            found.unread.push((beyond_followed(), author));
+            return found;
+        }
+        scripts.read += 1;
+    }
+    scripts.bytes += written.len() as u64;
+    found.text = Some((format!("{on_disk}{gap}{written}"), author));
+    found
 }
 
 fn beyond_followed() -> String {
@@ -2370,32 +2423,49 @@ p = os.path.join(BASE, "a.csv")"#
         fs::write(&small, "x = 1\n").expect("small script");
 
         let mut scripts = Scripts::default();
-        let unread = match read_script(&big, InterpreterKind::Python, 0, &mut scripts).1 {
-            Contents::Unread(why) => Some(why),
-            Contents::Text(_) | Contents::Computed | Contents::Nothing => None,
-        };
+        let read = read_script(&big, InterpreterKind::Python, 0, &mut scripts);
         assert!(
-            unread.as_deref().is_some_and(|why| why.contains("bytes")),
-            "a script over the limit is not read, and says why: {unread:?}"
+            read.unread
+                .iter()
+                .any(|(why, author)| why.contains("bytes") && *author == Author::File),
+            "a script over the limit is not read, and says why: {read:?}"
         );
-        assert!(matches!(
-            read_script(&small, InterpreterKind::Python, 0, &mut scripts).1,
-            Contents::Text(_)
-        ));
-        assert!(matches!(
-            read_script(
-                &dir.join("missing.py"),
-                InterpreterKind::Python,
-                0,
-                &mut scripts
-            )
-            .1,
-            Contents::Nothing
-        ));
-        assert!(matches!(
-            read_script(&dir, InterpreterKind::Ruby, 0, &mut scripts).1,
-            Contents::Nothing
-        ));
+        assert!(read.text.is_none());
+        assert!(only_text(&read_script(
+            &small,
+            InterpreterKind::Python,
+            0,
+            &mut scripts
+        )));
+        for (path, kind) in [
+            (dir.join("missing.py"), InterpreterKind::Python),
+            (dir.clone(), InterpreterKind::Ruby),
+        ] {
+            let read = read_script(&path, kind, 0, &mut scripts);
+            assert!(
+                read.text.is_none() && read.unread.is_empty() && read.computed.is_none(),
+                "{read:?}"
+            );
+        }
+    }
+
+    fn only_text(read: &Reading) -> bool {
+        read.text.is_some() && read.unread.is_empty() && read.computed.is_none()
+    }
+
+    #[test]
+    fn what_a_command_writes_is_read_beside_a_file_too_large_to_read() {
+        let dir = temp_dir("large-written");
+        let big = dir.join("big.sh");
+        fs::write(&big, "true\n".repeat(SCRIPT_LIMIT as usize / 4)).expect("big script");
+
+        let mut scripts = Scripts::default();
+        let command = super::super::decompose_in("echo ls > big.sh", &ShellEnv::default());
+        scripts.collect_writes(&command, &dir);
+        let read = read_script(&big, InterpreterKind::Shell, 0, &mut scripts);
+
+        assert_eq!(read.text, Some(("ls\n".to_owned(), Author::Typed)));
+        assert_eq!(read.unread.len(), 1, "{read:?}");
     }
 
     #[test]
@@ -2405,11 +2475,10 @@ p = os.path.join(BASE, "a.csv")"#
         fs::write(dir.join("pkg/__main__.py"), "x = open('a.csv')\n").expect("main module");
 
         let mut scripts = Scripts::default();
-        let (path, contents) =
-            read_script(&dir.join("pkg"), InterpreterKind::Python, 0, &mut scripts);
+        let read = read_script(&dir.join("pkg"), InterpreterKind::Python, 0, &mut scripts);
 
-        assert_eq!(path, dir.join("pkg/__main__.py"));
-        assert!(matches!(contents, Contents::Text(_)));
+        assert_eq!(read.path, dir.join("pkg/__main__.py"));
+        assert!(only_text(&read));
     }
 
     #[test]
@@ -2418,23 +2487,17 @@ p = os.path.join(BASE, "a.csv")"#
         let file = dir.join("s.py");
         fs::write(&file, "x = 1\n").expect("script");
 
-        let mut scripts = Scripts::default();
-        assert!(matches!(
-            read_script(&file, InterpreterKind::Python, MAX_DEPTH, &mut scripts).1,
-            Contents::Unread(_)
-        ));
+        let read = |depth, scripts: &mut Scripts| {
+            read_script(&file, InterpreterKind::Python, depth, scripts)
+        };
+        let unread = |read: &Reading| read.text.is_none() && read.unread.len() == 1;
+        assert!(unread(&read(MAX_DEPTH, &mut Scripts::default())));
 
         let mut scripts = Scripts::default();
         for _ in 0..MAX_SCRIPTS {
-            assert!(matches!(
-                read_script(&file, InterpreterKind::Python, 0, &mut scripts).1,
-                Contents::Text(_)
-            ));
+            assert!(only_text(&read(0, &mut scripts)));
         }
-        assert!(matches!(
-            read_script(&file, InterpreterKind::Python, 0, &mut scripts).1,
-            Contents::Unread(_)
-        ));
+        assert!(unread(&read(0, &mut scripts)));
     }
 
     #[test]
@@ -2523,11 +2586,13 @@ p = os.path.join(BASE, "a.csv")"#
             inspect(command, &dir, &env, 0, &mut scripts, &mut out);
         }
 
-        assert_eq!(out.len(), 1, "{out:?}");
-        assert!(out[0].opaque, "{out:?}");
-        assert_eq!(out[0].origin, Origin::Script);
+        // the word before the open quote, then what veil cannot follow
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].argv, ["echo"]);
+        assert!(out[1].opaque && out[1].in_file, "{out:?}");
+        assert_eq!(out[1].origin, Origin::Script);
         assert_eq!(
-            out[0].script.as_ref().map(|source| source.name.as_str()),
+            out[1].script.as_ref().map(|source| source.name.as_str()),
             Some("broken.sh")
         );
     }

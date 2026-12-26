@@ -170,6 +170,34 @@ fn assert_denied(repo: &Repo, command: &str) -> Verdict {
     verdict
 }
 
+/// Allowed, with what veil could not work out in the audit log. Returns the
+/// record: the last the command leaves.
+fn assert_logged(repo: &Repo, command: &str, reason_class: &str) -> Value {
+    let before = repo.records().len();
+    assert_allowed(repo, command);
+    let records = repo.records();
+    let record = records[before..]
+        .last()
+        .unwrap_or_else(|| panic!("left no record: {command}"))
+        .clone();
+
+    assert_eq!(record["decision"], "allow", "{record}");
+    assert_eq!(record["would_deny"], false, "{record}");
+    assert_eq!(record["reason_class"], reason_class, "{record}");
+    assert!(
+        reason(&record).contains("a script file is refused only for a protected path"),
+        "{record}"
+    );
+    record
+}
+
+fn reason(record: &Value) -> &str {
+    record["reason"].as_str().expect("a reason")
+}
+
+const UNKNOWN: &str = "dynamic_path_unresolvable";
+const UNREAD: &str = "script_too_large_to_inspect";
+
 fn assert_allowed(repo: &Repo, command: &str) {
     let verdict = call(repo, command);
     assert!(
@@ -468,40 +496,160 @@ fn an_unanalysable_shell_script_tail_does_not_hide_a_protected_read() {
         "echo 'unterminated\ncat data/clients/holdings.csv\n",
     );
 
-    let verdict = assert_denied(&malformed, "bash broken.sh");
+    // the shell stops there too: nothing after the open quote runs
+    let record = assert_logged(&malformed, "bash broken.sh", UNKNOWN);
     assert!(
-        verdict.reason().contains("found in script `broken.sh`"),
-        "{}",
-        verdict.reason()
+        reason(&record).contains("found in script `broken.sh`"),
+        "{record}"
     );
-    let records = malformed.records();
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0]["origin"], "script");
-    assert_eq!(records[0]["reason_class"], "dynamic_path_unresolvable");
+    assert_eq!(record["origin"], "script");
+
+    // the commands before what veil cannot follow run, and are judged
+    for (index, tail) in [
+        "echo 'unterminated\n",
+        "echo \"$(date\n",
+        "bash -c 'echo \"open'\n",
+        "echo x\\",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let name = format!("tail{index}.sh");
+        malformed.write(&name, &format!("echo start\n{tail}"));
+        assert_logged(&malformed, &format!("bash {name}"), UNKNOWN);
+        for read in [
+            format!("cat {HOLDINGS}\n{tail}"),
+            format!("echo start\ncat {HOLDINGS} {tail}"),
+        ] {
+            malformed.write(&name, &read);
+            let verdict = assert_denied(&malformed, &format!("bash {name}"));
+            assert!(
+                verdict.reason().contains("direct read"),
+                "{read}: {}",
+                verdict.reason()
+            );
+        }
+    }
 
     let truncated = repo("shell-opaque-limit");
-    let mut text = "echo ok\n".repeat(1024);
+    let mut text = "echo ok\n".repeat(4096);
     text.push_str("cat data/clients/holdings.csv\n");
     truncated.write("many.sh", &text);
 
-    let verdict = assert_denied(&truncated, "bash many.sh");
+    let record = assert_logged(&truncated, "bash many.sh", UNKNOWN);
     assert!(
-        verdict
-            .reason()
-            .contains("script_segments (limit 1024) at line 1025, byte 8193"),
-        "{}",
-        verdict.reason()
+        reason(&record).contains("script_total_segments (limit 4096) at line 4097, byte 32769"),
+        "{record}"
     );
-    assert!(!verdict.reason().contains(HOLDINGS));
+    assert!(!reason(&record).contains(HOLDINGS));
     assert!(
-        verdict.reason().contains("found in script `many.sh`"),
-        "{}",
-        verdict.reason()
+        reason(&record).contains("found in script `many.sh`"),
+        "{record}"
     );
-    let records = truncated.records();
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0]["origin"], "script");
-    assert_eq!(records[0]["reason_class"], "dynamic_path_unresolvable");
+    assert_eq!(record["origin"], "script");
+}
+
+/// bd-30b.2: a build writes a log to a path only the run knows, then runs what
+/// it built.
+#[test]
+fn a_script_that_builds_a_tool_and_runs_it_is_allowed_and_recorded() {
+    let repo = repo("build");
+    repo.write(
+        "build.sh",
+        "LOG=$(mktemp)\ncargo build > \"$LOG\"\n./target/release/tool\ndate > \"$1/stamp\"\n",
+    );
+
+    let record = assert_logged(&repo, "bash build.sh", UNKNOWN);
+    assert!(
+        reason(&record).contains("./target/release/tool"),
+        "{record}"
+    );
+    // where the output of the build goes changes nothing, nor does running the
+    // tool from the command line
+    assert_logged(&repo, "bash build.sh > \"$OUT\" 2>&1", UNKNOWN);
+    assert_logged(&repo, "bash build.sh && ./target/release/tool", UNKNOWN);
+
+    // the guess is still made for what was typed
+    let typed = "cargo build | tee \"$LOG\"; ./target/release/tool";
+    assert_denied(&repo, typed);
+}
+
+#[test]
+fn a_script_that_calls_itself_is_allowed_beside_a_protected_file() {
+    let repo = repo("itself");
+    repo.write("retry.sh", "echo try\nbash retry.sh again\n");
+    assert_logged(&repo, "bash retry.sh", UNREAD);
+
+    repo.write(
+        "retry.sh",
+        &format!("bash retry.sh again\ncat {HOLDINGS}\n"),
+    );
+    assert_denied(&repo, "bash retry.sh");
+}
+
+/// What veil does not know of a script a script wrote never hides what it does.
+#[test]
+fn what_a_script_writes_and_runs_is_read_beside_what_veil_cannot_see() {
+    let repo = repo("child");
+    for write in [
+        format!("printf 'cat {HOLDINGS}\\n' > child.sh"),
+        format!("printf 'cat {HOLDINGS}\\n' > child.sh; date >> child.sh"),
+        format!("date > child.sh; printf 'cat {HOLDINGS}\\n' >> child.sh"),
+        format!("date > \"$1\"; printf 'cat {HOLDINGS}\\n' > child.sh"),
+    ] {
+        repo.write("parent.sh", &format!("{write}\nbash child.sh\n"));
+        let verdict = assert_denied(&repo, "bash parent.sh");
+        assert!(
+            verdict.reason().contains("direct read"),
+            "{write}: {}",
+            verdict.reason()
+        );
+    }
+
+    repo.write("parent.sh", "date > child.sh\nbash child.sh\n");
+    assert_logged(&repo, "bash parent.sh", UNKNOWN);
+    assert_logged(&repo, "bash parent.sh; bash child.sh", UNKNOWN);
+
+    // on disk, under a write veil cannot see
+    repo.write("child.sh", &format!("cat {HOLDINGS}\n"));
+    assert_denied(&repo, "bash parent.sh");
+
+    // the same, typed
+    repo.write("child.sh", "echo ok\n");
+    assert_denied(&repo, "date > child.sh; bash child.sh");
+    // whoever runs it
+    repo.write("runner.sh", "bash child.sh\n");
+    assert_logged(&repo, "bash parent.sh; bash runner.sh", UNKNOWN);
+    assert_denied(&repo, "date > child.sh; bash runner.sh");
+}
+
+/// Work a script file uses up is no reason to stop judging what was typed.
+#[test]
+fn a_script_that_exhausts_a_limit_does_not_hide_what_is_typed_after_it() {
+    let repo = repo("exhausted");
+    let mut probes = String::from("python3 <<'END'\n");
+    for n in 0..17_000 {
+        probes.push_str(&format!("open('x{n}')\n"));
+    }
+    probes.push_str("END\n");
+    let work = format!("a={}\necho {}\n", "x".repeat(8192), "$a".repeat(2048));
+
+    for (name, text) in [
+        ("probes.sh", probes),
+        ("segments.sh", "echo ok\n".repeat(4097)),
+        ("work.sh", work),
+    ] {
+        repo.write(name, &text);
+        assert_logged(&repo, &format!("bash {name}"), UNKNOWN);
+        for typed in [
+            format!("cat {HOLDINGS}"),
+            format!("python3 -c \"import os; os.system('cat {HOLDINGS}')\""),
+            format!("printf 'cat {HOLDINGS}\\n' > t.sh; bash t.sh"),
+            format!("printf '#!/bin/sh\\ncat {HOLDINGS}\\n' > t.sh; ./t.sh"),
+        ] {
+            assert_denied(&repo, &format!("bash {name}; {typed}"));
+        }
+    }
 }
 
 #[test]
@@ -510,11 +658,12 @@ fn shell_files_have_their_own_budget_and_still_check_the_last_read() {
         "shell-budget",
         "default = \"deny\"\ndynamic_args = \"deny\"",
     );
-    for count in [64, 65, 70, 300, 1024] {
+    for count in [64, 65, 70, 300, 1024, 1025, 4096] {
         repo.write("build.sh", &"echo ok\n".repeat(count));
         assert_allowed(&repo, "bash build.sh");
     }
-    for count in [65, 300, 1024] {
+    assert_eq!(repo.records(), Vec::<Value>::new());
+    for count in [65, 300, 1024, 1500, 4096] {
         repo.write(
             "build.sh",
             &format!("{}cat {HOLDINGS}\n", "echo ok\n".repeat(count - 1)),
@@ -545,15 +694,17 @@ fn shell_tail_policy_is_independent_of_a_known_read() {
             mode,
             &format!("default = \"deny\"\ndynamic_args = \"{mode}\""),
         );
-        let tail = "echo ok\n".repeat(1025);
+        let tail = "echo ok\n".repeat(4097);
         repo.write("long.sh", &tail);
-        assert_eq!(call(&repo, "bash long.sh").denied(), mode == "deny");
-        if mode == "warn" {
-            assert!(repo.records().iter().any(|r| {
-                r["reason"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("script_segments"))
-            }));
+        if mode == "allow" {
+            assert_allowed(&repo, "bash long.sh");
+            assert_eq!(repo.records(), Vec::<Value>::new());
+        } else {
+            let record = assert_logged(&repo, "bash long.sh", UNKNOWN);
+            assert!(
+                reason(&record).contains("script_total_segments"),
+                "{record}"
+            );
         }
         repo.write("long.sh", &format!("cat {HOLDINGS}\n{tail}"));
         assert!(
@@ -579,10 +730,11 @@ fn work_exhaustion_keeps_a_protected_prefix_even_when_dynamic_text_is_allowed() 
                 .contains("direct read")
         );
         repo.write("work.sh", &expensive);
-        let verdict = call(&repo, "bash work.sh");
-        assert_eq!(verdict.denied(), mode == "deny");
-        if mode == "deny" {
-            assert!(verdict.reason().contains("script_work_bytes"));
+        if mode == "allow" {
+            assert_allowed(&repo, "bash work.sh");
+        } else {
+            let record = assert_logged(&repo, "bash work.sh", UNKNOWN);
+            assert!(reason(&record).contains("script_work_bytes"), "{record}");
         }
     }
 }
@@ -598,33 +750,26 @@ fn heredoc_paths_and_nested_files_spend_real_probes() {
     repo.write("child.sh", &body);
     repo.write("parent.sh", "bash child.sh\nbash child.sh\n");
     assert_allowed(&repo, "bash child.sh");
-    let verdict = assert_denied(&repo, "bash parent.sh");
-    assert!(
-        verdict.reason().contains("script_probes"),
-        "{}",
-        verdict.reason()
-    );
+    let record = assert_logged(&repo, "bash parent.sh", UNKNOWN);
+    assert!(reason(&record).contains("script_probes"), "{record}");
 }
 
 #[test]
 fn shell_file_locations_follow_source_lines_not_command_count() {
     let repo = repo("spans");
-    let prefix = "#!/bin/sh\n# setup\n".to_owned() + &"echo a; echo b\n".repeat(512);
+    let prefix = "#!/bin/sh\n# setup\n".to_owned() + &"echo a; echo b\n".repeat(2048);
     repo.write("build.sh", &format!("{prefix}  echo secret-marker\n"));
-    let verdict = assert_denied(&repo, "bash build.sh");
+    let record = assert_logged(&repo, "bash build.sh", UNKNOWN);
     assert!(
-        verdict
-            .reason()
-            .contains(&format!("line 515, byte {}", prefix.len() + 3)),
-        "{}",
-        verdict.reason()
+        reason(&record).contains(&format!("line 2051, byte {}", prefix.len() + 3)),
+        "{record}"
     );
-    assert!(!verdict.reason().contains("secret-marker"));
+    assert!(!reason(&record).contains("secret-marker"));
     repo.write("build.sh", "echo ok\n  echo 'bad\n");
-    let verdict = assert_denied(&repo, "bash build.sh");
-    assert!(verdict.reason().contains("shell_syntax"));
-    assert!(verdict.reason().contains("line 2"));
-    assert!(!verdict.reason().contains("bad"));
+    let record = assert_logged(&repo, "bash build.sh", UNKNOWN);
+    assert!(reason(&record).contains("shell_syntax"));
+    assert!(reason(&record).contains("line 2"));
+    assert!(!reason(&record).contains("bad"));
 }
 
 #[test]
@@ -646,12 +791,10 @@ fn long_install_shapes_and_nested_commands_reach_policy() {
 
     repo.write(
         "last.sh",
-        &format!("{}echo $(echo ok)\n", "echo ok\n".repeat(1023)),
+        &format!("{}echo $(echo ok)\n", "echo ok\n".repeat(4095)),
     );
     assert!(
-        assert_denied(&repo, "bash last.sh")
-            .reason()
-            .contains("script_segments")
+        reason(&assert_logged(&repo, "bash last.sh", UNKNOWN)).contains("script_total_segments")
     );
     repo.write(
         "write.sh",
@@ -674,13 +817,10 @@ fn repeated_files_share_the_hook_budget() {
     repo.write("one.sh", "echo done\n");
     let four = "bash many.sh; ".repeat(4);
     assert_allowed(&repo, &four);
-    let verdict = assert_denied(&repo, &format!("{four}bash one.sh"));
+    let record = assert_logged(&repo, &format!("{four}bash one.sh"), UNKNOWN);
     assert!(
-        verdict
-            .reason()
-            .contains("script_total_segments (limit 4096) at line 1"),
-        "{}",
-        verdict.reason()
+        reason(&record).contains("script_total_segments (limit 4096) at line 1"),
+        "{record}"
     );
 }
 
@@ -689,15 +829,14 @@ fn stored_code_cannot_lose_the_last_budget_stop() {
     let repo = repo("trap-budget");
     repo.write(
         "trap.sh",
-        &format!("{}trap 'echo hidden' EXIT\n", "echo ok\n".repeat(1023)),
+        &format!("{}trap 'echo hidden' EXIT\n", "echo ok\n".repeat(4095)),
     );
-    let verdict = assert_denied(&repo, "bash trap.sh");
+    let record = assert_logged(&repo, "bash trap.sh", UNKNOWN);
     assert!(
-        verdict.reason().contains("script_segments"),
-        "{}",
-        verdict.reason()
+        reason(&record).contains("script_total_segments"),
+        "{record}"
     );
-    assert!(!verdict.reason().contains("echo hidden"));
+    assert!(!reason(&record).contains("echo hidden"));
 }
 
 #[test]
@@ -721,39 +860,23 @@ fn a_script_that_runs_a_script_is_followed_three_levels_deep() {
 }
 
 #[test]
-fn a_chain_longer_than_veil_follows_is_refused_where_protected_data_is_in_reach() {
+fn a_chain_longer_than_veil_follows_is_allowed_and_recorded() {
     let repo = repo("deep");
     repo.write("s0.sh", "bash s1.sh\n");
     repo.write("s1.sh", "bash s2.sh\n");
     repo.write("s2.sh", "bash s3.sh\n");
+    // the known cost of logging what is not read (README, Script Files)
     repo.write("s3.sh", "cat data/clients/holdings.csv\n");
 
-    let verdict = assert_denied(&repo, "bash s0.sh");
-
+    let record = assert_logged(&repo, "bash s0.sh", UNREAD);
     assert!(
-        verdict.reason().contains("`s3.sh`"),
-        "the script that was not read is named: {}",
-        verdict.reason()
+        reason(&record).contains("`s3.sh`"),
+        "the script that was not read is named: {record}"
     );
-    let records = repo.records();
-    assert_eq!(
-        records[0]["reason_class"], "script_too_large_to_inspect",
-        "{records:?}"
-    );
+    assert_eq!(repo.records().len(), 1);
 
-    // from a directory with nothing protected in it the same chain is let through,
-    // and recorded
-    let clean = repo_with("deep-clean", "");
-    clean.write("clean/s0.sh", "bash s1.sh\n");
-    clean.write("clean/s1.sh", "bash s2.sh\n");
-    clean.write("clean/s2.sh", "bash s3.sh\n");
-    clean.write("clean/s3.sh", "echo done\n");
-    let allowed = call(&clean, "cd clean && bash s0.sh");
-    assert!(!allowed.denied());
-    let records = clean.records();
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0]["decision"], "allow");
-    assert_eq!(records[0]["reason_class"], "script_too_large_to_inspect");
+    // a level nearer, it is read
+    assert_denied(&repo, "bash s1.sh");
 }
 
 #[test]
@@ -824,24 +947,15 @@ fn a_script_that_is_itself_protected_is_denied_for_being_named_and_is_not_read()
 }
 
 #[test]
-fn a_script_over_the_limit_is_refused_where_protected_data_is_in_reach() {
+fn a_script_over_the_limit_is_allowed_and_recorded() {
     let repo = repo("large");
     repo.write("big.py", &"x = 1\n".repeat(60_000));
 
-    let verdict = assert_denied(&repo, "python3 big.py");
-
-    let reason = verdict.reason();
-    assert!(reason.contains("`big.py`"), "{reason}");
-    assert!(reason.contains("262144"), "{reason}");
-    assert!(
-        verdict.stderr.contains("Script not inspected"),
-        "the agent is told what to do: {}",
-        verdict.stderr
-    );
-    let records = repo.records();
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0]["reason_class"], "script_too_large_to_inspect");
-    assert_eq!(records[0]["origin"], "script");
+    let record = assert_logged(&repo, "python3 big.py", UNREAD);
+    assert!(reason(&record).contains("`big.py`"), "{record}");
+    assert!(reason(&record).contains("262144"), "{record}");
+    assert_eq!(record["origin"], "script");
+    assert_eq!(repo.records().len(), 1);
 
     // `veil audit --class` lists it
     let output = veil(&repo)
@@ -858,23 +972,37 @@ fn a_script_over_the_limit_is_refused_where_protected_data_is_in_reach() {
     );
 }
 
+/// One the command string writes is typed text: judged by what is in reach.
 #[test]
-fn a_script_over_the_limit_is_allowed_and_recorded_where_nothing_protected_is_in_reach() {
-    let repo = repo("large-clean");
-    repo.write("clean/big.py", &"x = 1\n".repeat(60_000));
+fn a_typed_script_over_the_limit_is_refused_where_protected_data_is_in_reach() {
+    let repo = repo("large-typed");
+    let write = format!("cat > big.py <<'EOF'\n{}EOF\n", "x = 1\n".repeat(60_000));
 
-    let verdict = call(&repo, "cd clean && python3 big.py");
+    let verdict = assert_denied(&repo, &format!("{write}python3 big.py"));
+    assert!(verdict.reason().contains("262144"), "{}", verdict.reason());
+    assert!(
+        verdict.stderr.contains("Script not inspected"),
+        "the agent is told what to do: {}",
+        verdict.stderr
+    );
 
-    assert!(!verdict.denied());
-    let records = repo.records();
+    let before = repo.records().len();
+    assert_allowed(&repo, &format!("cd clean\n{write}python3 big.py"));
+    let records = &repo.records()[before..];
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0]["decision"], "allow");
-    assert_eq!(records[0]["reason_class"], "script_too_large_to_inspect");
+    assert_eq!(records[0]["reason_class"], UNREAD);
     assert!(
-        records[0]["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("nothing protected is within reach")),
+        reason(&records[0]).contains("nothing protected is within reach"),
         "{records:?}"
+    );
+
+    // a short script typed over a file too large to read is read
+    repo.write("big.sh", &"true\n".repeat(60_000));
+    assert_logged(&repo, "bash big.sh", UNREAD);
+    assert_denied(
+        &repo,
+        &format!("echo 'cat {HOLDINGS}' > big.sh; bash big.sh"),
     );
 }
 
@@ -890,13 +1018,8 @@ fn the_limit_is_on_the_size_of_the_file() {
 
     let at = assert_denied(&repo, "python3 at_limit.py");
     assert!(at.reason().contains("found in script"), "{}", at.reason());
-    let over = assert_denied(&repo, "python3 over_limit.py");
-    assert!(
-        !over.reason().contains("found in script"),
-        "{}",
-        over.reason()
-    );
-    assert!(over.reason().contains("262145"), "{}", over.reason());
+    let over = assert_logged(&repo, "python3 over_limit.py", UNREAD);
+    assert!(reason(&over).contains("262145"), "{over}");
 }
 
 #[test]

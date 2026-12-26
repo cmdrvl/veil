@@ -849,9 +849,10 @@ fn annotate_script_outcomes(outcomes: &mut [CandidateOutcome], source: &ScriptSo
 }
 
 /// The outcome for a script veil was asked to run and did not read: it is larger
-/// than the limit, or is one script too many. It is judged by what its directory
-/// holds, the look a recursive copy of that directory would get: a protected
-/// path within reach denies it; with none, it is allowed and recorded.
+/// than the limit, or is one script too many. A script file is allowed and
+/// recorded (bd-30b.2). One the command string itself writes is judged by what
+/// its directory holds, the look a recursive copy of that directory would get: a
+/// protected path within reach denies it; with none, it is allowed and recorded.
 fn unread_script_outcome(
     hook_input: &HookInput,
     config: &config::Config,
@@ -867,18 +868,22 @@ fn unread_script_outcome(
         .map(|word| readable(command_basename(word)))
         .unwrap_or_default();
     let name = readable(&source.name);
-    let reach = evaluate_access_with(
-        &EvaluationInput::new(
-            hook_input.tool,
-            source.run_in.clone(),
-            PathExposure::ReadsContents,
+    let reach = || {
+        evaluate_access_with(
+            &EvaluationInput::new(
+                hook_input.tool,
+                source.run_in.clone(),
+                PathExposure::ReadsContents,
+            )
+            .with_argv_command(&program, true),
+            config,
+            registry,
+            matchers,
         )
-        .with_argv_command(&program, true),
-        config,
-        registry,
-        matchers,
-    );
-    let decision = if reach.reason.is_some() {
+    };
+    let decision = if command.in_file {
+        evaluator::logged(&format!("`{program}` runs `{name}`, which {why}"))
+    } else if reach().reason.is_some() {
         evaluator::resolve_policy(
             &config.policy.default,
             None,
@@ -1010,7 +1015,7 @@ fn dynamic_outcome(
 
     Some(CandidateOutcome {
         path: PathBuf::from(label),
-        decision: dynamic_args_decision(config, &program, &what, why)?,
+        decision: dynamic_args_decision(config, &program, &what, why, command.in_file)?,
         sensitivity: None,
         origin: command.origin,
         reason_class: ReasonClass::DynamicPath,

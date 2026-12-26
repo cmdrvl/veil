@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::expand::{self, Redirection, Vars, Word};
+use super::written::Author;
 use super::{RedirectTarget, redirect, wrappers, written};
 use super::{collect_input_redirect_paths, is_shell_assignment, lookup};
 
@@ -36,7 +37,7 @@ pub use super::expand::ShellEnv;
 pub const MAX_DEPTH: usize = 8;
 /// Segments analysed in one command string, counted across every level.
 pub const MAX_SEGMENTS: usize = 64;
-const FILE_SEGMENTS: usize = 1024;
+/// Segments analysed in the script files of one Bash call, all together.
 const TOTAL_SEGMENTS: usize = 4096;
 const WORK_BYTES: usize = 8 * 1024 * 1024;
 const PROBES: usize = 16_384;
@@ -46,7 +47,6 @@ pub(super) enum Stop {
     Syntax,
     Depth,
     Inline,
-    File,
     Total,
     Work,
     Probes,
@@ -58,7 +58,6 @@ impl Stop {
             Self::Syntax => "shell_syntax (unbalanced or incomplete shell text)",
             Self::Depth => "shell_depth (limit 8)",
             Self::Inline => "inline_segments (limit 64)",
-            Self::File => "script_segments (limit 1024)",
             Self::Total => "script_total_segments (limit 4096)",
             Self::Work => "script_work_bytes (limit 8388608)",
             Self::Probes => "script_probes (limit 16384)",
@@ -102,15 +101,19 @@ impl ShellStop {
     }
 }
 
-/// The counters belong to the hook call. A new shell file gets a new local
-/// segment limit, never a new allowance for the work of inspecting files.
+/// The counters belong to the hook call: a new shell file never gets a new
+/// allowance for the work of inspecting files.
 #[derive(Default)]
 pub(super) struct FileBudget {
     segments: std::cell::Cell<usize>,
     bytes: std::cell::Cell<usize>,
     probes: std::cell::Cell<usize>,
-    probes_exhausted: std::cell::Cell<bool>,
+    /// Who wrote the text that was refused a probe, the stricter of them: every
+    /// text read after the first refusal may have been misread (bd-30b.2).
+    probes_refused: std::cell::Cell<Option<Author>>,
     exhausted: std::cell::Cell<Option<Stop>>,
+    /// Who wrote the text being inspected.
+    author: std::cell::Cell<Author>,
 }
 
 impl FileBudget {
@@ -138,12 +141,22 @@ impl FileBudget {
     }
 
     pub(super) fn probes(&self, amount: usize) -> bool {
-        if self.probes_exhausted.get() {
-            return false;
+        let granted =
+            !self.probes_exhausted() && self.charge(&self.probes, amount, PROBES, Stop::Probes);
+        if !granted {
+            let refused = self.probes_refused.get().max(Some(self.author.get()));
+            self.probes_refused.set(refused);
         }
-        let granted = self.charge(&self.probes, amount, PROBES, Stop::Probes);
-        self.probes_exhausted.set(!granted);
         granted
+    }
+
+    pub(super) fn author(&self) -> Author {
+        self.author.get()
+    }
+
+    /// Goes into a text `author` wrote. Returns the author to go back to.
+    pub(super) fn enter(&self, author: Author) -> Author {
+        self.author.replace(author)
     }
 
     pub(super) fn probe_count(&self) -> usize {
@@ -151,7 +164,11 @@ impl FileBudget {
     }
 
     pub(super) fn probes_exhausted(&self) -> bool {
-        self.probes_exhausted.get()
+        self.probes_refused.get().is_some()
+    }
+
+    pub(super) fn probes_refused(&self) -> Option<Author> {
+        self.probes_refused.get()
     }
 
     pub(super) fn exhausted(&self) -> Option<Stop> {
@@ -430,17 +447,25 @@ impl Run {
             .get_or_insert(ShellStop::new(Stop::Depth, "", None));
     }
 
-    fn limit(&self) -> usize {
-        if self.file {
-            FILE_SEGMENTS
-        } else {
-            MAX_SEGMENTS
-        }
+    /// Whether the text is a script's and not what the command string says
+    /// itself: only scripts are read on a budget.
+    fn in_script(&self) -> bool {
+        self.budget.is_some()
+    }
+
+    /// Whether no further segment can be taken. A script file has no limit of
+    /// its own, only the one all of them share.
+    fn full(&self) -> bool {
+        (!self.file && self.segments >= MAX_SEGMENTS)
+            || self
+                .budget
+                .as_ref()
+                .is_some_and(|budget| budget.exhausted().is_some())
     }
 
     fn take_segment(&mut self, text: &str, offset: Option<usize>) -> bool {
-        let cause = if self.segments >= self.limit() {
-            Some(if self.file { Stop::File } else { Stop::Inline })
+        let cause = if !self.file && self.segments >= MAX_SEGMENTS {
+            Some(Stop::Inline)
         } else if let Some(budget) = &self.budget {
             (!budget.charge(&budget.segments, 1, TOTAL_SEGMENTS, Stop::Total))
                 .then(|| budget.exhausted().expect("failed charge"))
@@ -513,11 +538,14 @@ fn project(
     if let Some(cause) = run.budget.as_ref().and_then(|b| b.exhausted()) {
         run.stop.get_or_insert(ShellStop::new(cause, "", None));
     }
-    if run.failed && run.budget.as_ref().is_none_or(|b| b.exhausted().is_none()) {
-        return (
-            vec![SimpleCommand::opaque()],
-            run.stop.or(Some(ShellStop::new(Stop::Syntax, "", None))),
-        );
+    if run.failed {
+        run.stop
+            .get_or_insert(ShellStop::new(Stop::Syntax, "", None));
+        if !run.in_script() {
+            return (vec![SimpleCommand::opaque()], run.stop);
+        }
+        // the commands that were read stay, before an opaque tail
+        run.truncated = true;
     }
     let assignments = run.assigned.iter().map(String::len).sum::<usize>();
     for simple in &mut commands {
@@ -648,20 +676,24 @@ fn script_body(
         return;
     }
     let mut failed_at = 0;
-    let Some(segments) = scan_at(text, &mut failed_at, run.budget.as_deref()) else {
+    let mut scanned = scan_at(text, &mut failed_at, run.budget.as_deref());
+    if scanned.is_none() {
         run.failed = true;
-        let cause = run
-            .budget
-            .as_ref()
-            .and_then(|b| b.exhausted())
-            .unwrap_or(Stop::Syntax);
+        let exhausted = run.budget.as_ref().and_then(|b| b.exhausted());
         run.stop.get_or_insert_with(|| {
             ShellStop::new(
-                cause,
+                exhausted.unwrap_or(Stop::Syntax),
                 text,
                 (depth == 0 && origin == Origin::Top).then_some(failed_at),
             )
         });
+        // The words before the one that failed are whole. In a script what
+        // follows them is only logged, so they are read (bd-30b.2).
+        if run.in_script() && exhausted.is_none() {
+            scanned = scan_at(&text[..failed_at], &mut 0, run.budget.as_deref());
+        }
+    }
+    let Some(segments) = scanned else {
         return;
     };
 
@@ -706,7 +738,7 @@ fn script_body(
             if run.budget.as_ref().is_some_and(|b| b.exhausted().is_some()) {
                 return;
             }
-            if run.truncated && run.segments >= run.limit() {
+            if run.truncated && run.full() {
                 break;
             }
         }
@@ -729,6 +761,9 @@ fn script_body(
             None => {
                 let Some(raw) = expand::raw_words(&segment.text) else {
                     run.failed = true;
+                    if run.in_script() {
+                        continue;
+                    }
                     return;
                 };
                 if redirected {
@@ -768,6 +803,9 @@ fn script_body(
 
                 let Some(words) = run.vars.words(&raw, &run.env) else {
                     run.failed = true;
+                    if run.in_script() {
+                        continue;
+                    }
                     return;
                 };
                 words

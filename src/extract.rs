@@ -130,6 +130,11 @@ pub struct CommandExtraction {
     /// segments or nesting than veil follows (bd-2mi).
     pub opaque: bool,
     pub shell_stop: Option<decompose::ShellStop>,
+    /// What veil cannot work out here (an unresolved word, an opaque text, a
+    /// script not read) is in a script file, or was written by one. The
+    /// dynamic-argument stance is for what was typed, so this is logged and not
+    /// refused (bd-30b.2).
+    pub in_file: bool,
     /// The command is one that reads or ships the files it is given, or its
     /// program is itself unresolved: an unresolved argument is blocked even
     /// when nothing protected is in play. Any other command is blocked only
@@ -207,6 +212,7 @@ impl CommandExtraction {
             cwd_unresolved: false,
             opaque: false,
             shell_stop: None,
+            in_file: false,
             dynamic_strict: false,
             assigned_paths: Vec::new(),
             egress: false,
@@ -261,17 +267,19 @@ pub(crate) fn project_bash(
         }
         commands.push(found);
         // An interpreter run on a script file: what is in the file is read too.
-        let budget = scripts.budget.clone();
-        probes::within(budget.clone(), || {
+        probes::within(scripts.budget.clone(), || {
             script::inspect(&simple, cwd, &env, 0, &mut scripts, &mut commands);
         });
-        if budget.probes_exhausted() {
-            let mut tail = command_extraction(&SimpleCommand::opaque(), cwd, false);
-            tail.origin = Origin::Script;
-            tail.shell_stop = Some(decompose::ShellStop::new(decompose::Stop::Probes, "", None));
-            commands.push(tail);
-            break;
-        }
+    }
+
+    // A path veil had no probe left to look up reads as a missing file. The
+    // commands typed after that one were judged all the same.
+    if let Some(author) = scripts.budget.probes_refused() {
+        let mut tail = command_extraction(&SimpleCommand::opaque(), cwd, false);
+        tail.origin = Origin::Script;
+        tail.shell_stop = Some(decompose::ShellStop::new(decompose::Stop::Probes, "", None));
+        tail.in_file = author == written::Author::File;
+        commands.push(tail);
     }
 
     // what the string changes, the scripts it runs inherit
@@ -324,6 +332,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
             cwd_unresolved: command.cwd_unresolved,
             opaque: true,
             shell_stop: None,
+            in_file: false,
             dynamic_strict: true,
             assigned_paths,
             egress: false,
@@ -503,6 +512,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
         cwd_unresolved: command.cwd_unresolved,
         opaque: false,
         shell_stop: None,
+        in_file: false,
         dynamic_strict: is_dynamic_strict(program)
             || command.cwd_unresolved
             || inline_refusal.is_some(),

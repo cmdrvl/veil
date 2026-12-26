@@ -32,6 +32,10 @@ pub(super) struct ScriptFiles {
     pub reads: Vec<String>,
     /// `w`, `W` and the `w` flag of `s`: files the script writes.
     pub writes: Vec<String>,
+    /// The command lines `e` hands the shell. Beside [`Self::refused`], not
+    /// instead of it: they are judged where the refusal is only logged
+    /// (bd-30b.2).
+    pub commands: Vec<String>,
     /// The script, as written, when veil cannot judge what it does: no reading
     /// parses it, or it runs a command (`e`, or the `e` flag of `s`).
     pub refused: Option<String>,
@@ -141,6 +145,7 @@ fn judge(readings: &[(bool, Vec<String>)], files: &mut ScriptFiles) -> (bool, bo
                 runs |= found.runs;
                 merge(&mut files.reads, found.reads);
                 merge(&mut files.writes, found.writes);
+                merge(&mut files.commands, found.commands);
             }
         }
     }
@@ -394,6 +399,7 @@ const SED_STREAMS: &[&str] = &["/dev/stdin", "/dev/stdout", "/dev/stderr"];
 struct Found {
     reads: Vec<String>,
     writes: Vec<String>,
+    commands: Vec<String>,
     runs: bool,
 }
 
@@ -517,7 +523,10 @@ impl Parser {
                 // GNU `e [command]`: runs a command, to the end of the line.
                 'e' if self.gnu => {
                     self.found.runs = true;
+                    let start = self.at;
                     self.line();
+                    let command: String = self.text[start..self.at].iter().collect();
+                    self.found.commands.push(command.trim().to_owned());
                 }
                 _ => return None,
             }
@@ -1287,6 +1296,10 @@ mod tests {
                 .any(|name| name == ".env")
         );
 
+        assert_eq!(
+            file_script_files("1e cat .env\n$!{\n e id -u \n}\n").commands,
+            ["cat .env".to_owned(), "id -u".to_owned()]
+        );
         for text in ["e id\n", "s/a/b/e\n", "k\n", "r\n", "s/a/b\n", "/x/{\np\n"] {
             assert!(file_script_files(text).refused.is_some(), "{text:?}");
         }

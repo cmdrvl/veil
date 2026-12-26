@@ -494,12 +494,11 @@ fn a_script_file_that_writes_a_protected_file_is_denied() {
 }
 
 #[test]
-fn a_script_file_veil_cannot_parse_or_that_runs_a_command_is_refused_not_skipped() {
-    let repo = repo("file-refused", None);
+fn a_script_file_veil_cannot_parse_or_that_runs_a_command_is_recorded_not_skipped() {
+    let repo = repo("file-recorded", None);
     let broken = [
         ("exec.sed", "e id\n"),
         ("exec-flag.sed", "s/a/b/e\n"),
-        ("exec-block.sed", "$!{\n  e cat .env\n}\n"),
         ("k.sed", "k\n"),
         ("no-name.sed", "r\n"),
         ("unterminated.sed", "s/a/b\n"),
@@ -511,23 +510,32 @@ fn a_script_file_veil_cannot_parse_or_that_runs_a_command_is_refused_not_skipped
         let command = format!("sed -f {name} notes.txt");
         let verdict = judge(&repo, &command);
 
-        assert!(verdict.denied, "should be refused: {command}");
+        // a script file's unknowns are logged (bd-30b.2); typed ones are refused
+        assert!(!verdict.denied, "should be allowed: {command}");
         assert!(
             verdict
                 .records
                 .iter()
-                .any(|record| record["decision"] == "deny"
-                    && record["reason_class"] == "dynamic_path_unresolvable"),
-            "{command}: expected a dynamic_path_unresolvable denial: {:?}",
+                .any(|record| record["decision"] == "allow"
+                    && record["reason_class"] == "dynamic_path_unresolvable"
+                    && record["reason"].as_str().is_some_and(
+                        |reason| reason.contains(&format!("the sed script in {name}"))
+                    )),
+            "{command}: expected a record that names the script file: {:?}",
             verdict.records
         );
-        assert!(
-            verdict
-                .reason
-                .contains(&format!("the sed script in {name}")),
-            "{command}: the reason names the script file: {}",
-            verdict.reason
-        );
+        let typed = format!("sed -f - notes.txt <<'EOF'\n{text}EOF");
+        assert!(judge(&repo, &typed).denied, "should be refused: {typed}");
+    }
+
+    // the command `e` spells out is one the script runs
+    for (name, text) in [
+        ("exec-read.sed", "1e cat .env\n"),
+        ("exec-block.sed", "$!{\n  e cat .env\n}\n"),
+    ] {
+        write(&repo, name, text);
+        let command = format!("sed -f {name} notes.txt");
+        assert_denied_for(&repo, &command, ".env", "direct_read");
     }
 
     // `dynamic_args` governs it like a word veil cannot resolve; a file the
@@ -676,8 +684,10 @@ fn a_file_run_by_name_whose_first_line_names_sed_is_a_sed_script() {
     write(&repo, "write.sed", "#!/bin/sed -f\nw .env\n");
     write(&repo, "plain.sed", "#!/bin/sed -f\ns/a/b/\n");
     write(&repo, "exec.sed", "#!/bin/sed -f\ne id\n");
+    write(&repo, "exec-read.sed", "#!/bin/sed -f\ne cat .env\n");
 
     for command in [
+        "./exec-read.sed notes.txt",
         "./read.sed notes.txt",
         "./env.sed notes.txt",
         "./gnu.sed notes.txt",
@@ -688,9 +698,14 @@ fn a_file_run_by_name_whose_first_line_names_sed_is_a_sed_script() {
     assert_denied_for(&repo, "./write.sed notes.txt", ".env", "argv_path");
 
     let verdict = judge(&repo, "./exec.sed notes.txt");
+    assert!(!verdict.denied, "{}", verdict.reason);
     assert!(
-        verdict.denied,
-        "a shebang script that runs a command is refused"
+        verdict
+            .records
+            .iter()
+            .any(|record| record["reason_class"] == "dynamic_path_unresolvable"),
+        "a shebang script that runs a command is recorded: {:?}",
+        verdict.records
     );
     assert_allowed(&repo, &["./plain.sed notes.txt"]);
 }
@@ -740,12 +755,12 @@ fn a_script_file_larger_than_the_limit_is_judged_like_other_unread_scripts() {
 
     // where a protected path is within reach of the directory it runs in
     let verdict = judge(&repo, "sed -f big.sed notes.txt");
-    assert!(verdict.denied, "unread and protected data in reach");
+    assert!(!verdict.denied, "{}", verdict.reason);
     assert!(
         verdict
             .records
             .iter()
-            .any(|record| record["decision"] == "deny"
+            .any(|record| record["decision"] == "allow"
                 && record["reason_class"] == "script_too_large_to_inspect"),
         "{:?}",
         verdict.records

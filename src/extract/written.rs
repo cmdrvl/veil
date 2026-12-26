@@ -9,10 +9,12 @@
 //! The text is known when the string spells it out: `echo` and `printf`
 //! arguments, a here-document or a here-string, sent to a file by `>`, `>>` or
 //! `tee`. A file written with text veil cannot see (a variable, a substitution,
-//! a pipe, a program's output) is [`Writes::Computed`]: run as a script, it is as
+//! a pipe, a program's output) is [`Writes::unseen`]: run as a script, it is as
 //! unresolved as a word veil cannot resolve, and the dynamic-argument stance
 //! decides. Text built at run time that no literal shows (`printf "$X"`,
-//! `base64 -d`) is the same limit as a path built at run time.
+//! `base64 -d`) is the same limit as a path built at run time. The stance is for
+//! what was typed: when a script file did the writing, the run is logged
+//! ([`Author`]).
 //!
 //! The record is the writes of the whole string, in no order. A loop runs a
 //! script an earlier iteration wrote, and a write after `&&` or `||` may not
@@ -29,43 +31,59 @@ use super::{SimpleCommand, command_name, lexical_path};
 /// unknown as one written with text veil cannot see.
 const MAX_FILES: usize = 256;
 
+/// Where a text veil reads comes from. What veil cannot work out in a typed one
+/// is under the dynamic-argument stance; in a script file it is logged
+/// (bd-30b.2). `Typed` is the greater, so the greater of two is the stricter.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Author {
+    /// A script file that was on disk before the command string ran.
+    File,
+    /// The command string itself.
+    #[default]
+    Typed,
+}
+
 /// What a command string writes, by file.
 #[derive(Default)]
 pub(super) struct Written {
     files: HashMap<String, Vec<Body>>,
     /// A command wrote to a path veil cannot resolve (`> "$OUT"`): any file is
     /// one it may have written.
-    computed_target: bool,
+    computed_target: Option<Author>,
     /// More files than [`MAX_FILES`].
-    overflow: bool,
+    overflow: Option<Author>,
 }
 
-enum Body {
-    Text(String),
-    Unknown,
+struct Body {
+    /// `None` when veil cannot see it.
+    text: Option<String>,
+    author: Author,
 }
 
-/// What the string writes to one file.
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum Writes {
-    /// Nothing the string writes is the file: it is read as it is on disk.
-    Untouched,
+/// What the string writes to one file, each part with who wrote it. All `None`
+/// when nothing it writes is the file, which is then read as it is on disk.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct Writes {
     /// The text written, one write after another.
-    Text(String),
-    /// Something is written that veil cannot see.
-    Computed,
+    pub(super) text: Option<(String, Author)>,
+    /// Something is written to it that veil cannot see.
+    pub(super) unseen: Option<Author>,
+    /// Nothing is there, and something is written to a path veil cannot
+    /// resolve: that path may be this one.
+    pub(super) guess: Option<Author>,
 }
 
 impl Written {
     /// Adds the writes of `commands`, run in `cwd` unless they say otherwise.
-    pub(super) fn collect(&mut self, commands: &[SimpleCommand], cwd: &Path) {
-        self.collect_bounded(commands, cwd, None);
+    pub(super) fn collect(&mut self, commands: &[SimpleCommand], cwd: &Path, author: Author) {
+        self.collect_bounded(commands, cwd, author, None);
     }
 
     pub(super) fn collect_bounded(
         &mut self,
         commands: &[SimpleCommand],
         cwd: &Path,
+        author: Author,
         budget: Option<&super::decompose::FileBudget>,
     ) {
         for command in commands {
@@ -77,7 +95,7 @@ impl Written {
                 // group, or `exec > file`. What reaches the file is written
                 // elsewhere in the string.
                 for output in &line.outputs {
-                    self.record(output.target, cwd, command, None);
+                    self.record(output.target, cwd, command, author, None);
                 }
                 continue;
             };
@@ -88,80 +106,87 @@ impl Written {
             if let Some(budget) = budget
                 && !reserve_output(budget, program, args, command, line.outputs.len())
             {
-                self.overflow = true;
+                self.overflow = self.overflow.max(Some(author));
                 return;
             }
             let text = stdout_text(program, args, command, &line);
 
             for output in &line.outputs {
                 let body = if output.stdout { text.clone() } else { None };
-                self.record(output.target, cwd, command, body);
+                self.record(output.target, cwd, command, author, body);
             }
             if is_tee(program) {
                 let from_stdin = stdin_text(command, &line);
                 for target in args.iter().filter(|word| !is_option(word)) {
-                    self.record(target, cwd, command, from_stdin.clone());
+                    self.record(target, cwd, command, author, from_stdin.clone());
                 }
             }
         }
     }
 
-    fn record(&mut self, target: &str, cwd: &Path, command: &SimpleCommand, text: Option<String>) {
+    fn record(
+        &mut self,
+        target: &str,
+        cwd: &Path,
+        command: &SimpleCommand,
+        author: Author,
+        text: Option<String>,
+    ) {
         // a terminal, a descriptor and the bit bucket are not a file to run
         if target.starts_with("/dev/") {
             return;
         }
         if !usable(target) || command.cwd_unresolved {
-            self.computed_target = true;
+            self.computed_target = self.computed_target.max(Some(author));
             return;
         }
 
         let key = key(&locate(target, cwd));
         if !self.files.contains_key(&key) && self.files.len() >= MAX_FILES {
-            self.overflow = true;
+            self.overflow = self.overflow.max(Some(author));
             return;
         }
         self.files
             .entry(key)
             .or_default()
-            .push(text.map_or(Body::Unknown, Body::Text));
+            .push(Body { text, author });
     }
 
     /// What the string writes to `path`. `on_disk` is whether a file is there
     /// now: a file veil sees is not one a path built at run time may be writing.
+    ///
+    /// What veil can see is given even where there is more it cannot: a
+    /// protected path in it is still one the script names.
     pub(super) fn find(&self, path: &Path, on_disk: bool) -> Writes {
-        if self.overflow {
-            return Writes::Computed;
-        }
+        let mut found = Writes {
+            unseen: self.overflow,
+            ..Writes::default()
+        };
+        let Some(bodies) = self.files.get(&key(path)) else {
+            found.guess = self.computed_target.filter(|_| !on_disk);
+            return found;
+        };
 
-        match self.files.get(&key(path)) {
-            Some(bodies) => {
-                let mut text = String::new();
-                for body in bodies {
-                    match body {
-                        Body::Text(piece) => {
-                            text.push_str(piece);
-                            if !piece.ends_with('\n') {
-                                text.push('\n');
-                            }
-                        }
-                        Body::Unknown => return Writes::Computed,
-                    }
-                }
-                Writes::Text(text)
+        for body in bodies {
+            let Some(piece) = &body.text else {
+                found.unseen = found.unseen.max(Some(body.author));
+                continue;
+            };
+            let (text, author) = found.text.get_or_insert((String::new(), body.author));
+            *author = body.author.max(*author);
+            text.push_str(piece);
+            if !piece.ends_with('\n') {
+                text.push('\n');
             }
-            None if self.computed_target && !on_disk => Writes::Computed,
-            None => Writes::Untouched,
         }
+        found
     }
 
     /// The first line of the first text written to `path`: a file run by name is
     /// run under the interpreter that line names.
     pub(super) fn first_line(&self, path: &Path) -> Option<String> {
-        match self.files.get(&key(path))?.first()? {
-            Body::Text(text) => text.lines().next().map(str::to_owned),
-            Body::Unknown => None,
-        }
+        let first = self.files.get(&key(path))?.first()?.text.as_ref()?;
+        first.lines().next().map(str::to_owned)
     }
 }
 
@@ -322,7 +347,7 @@ fn reserve_output(
 /// What `command` writes into a pipe, for the shell or interpreter at the other
 /// end (bd-u4u): what [`stdout_text`] knows, and what `cat` and `tee` pass on
 /// from a pipe of their own. Nothing else is given the passed-on text: a file
-/// `tee` writes from a pipe stays [`Writes::Computed`].
+/// `tee` writes from a pipe stays [`Writes::unseen`].
 pub(super) fn piped_output(
     command: &SimpleCommand,
     budget: Option<&super::decompose::FileBudget>,
@@ -617,7 +642,11 @@ mod tests {
             home: None,
         };
         let mut written = Written::default();
-        written.collect(&decompose_in(command, &env), Path::new("/work"));
+        written.collect(
+            &decompose_in(command, &env),
+            Path::new("/work"),
+            Author::Typed,
+        );
         written
     }
 
@@ -626,9 +655,23 @@ mod tests {
     }
 
     fn lines(command: &str, file: &str) -> Vec<String> {
-        match text(command, file) {
-            Writes::Text(text) => text.lines().map(str::to_owned).collect(),
-            other => panic!("{command}: {other:?}"),
+        let found = text(command, file);
+        let (text, _) = found.text.clone().unwrap_or_default();
+
+        assert_eq!(found, literal(&text), "{command}");
+        text.lines().map(str::to_owned).collect()
+    }
+
+    const UNSEEN: Writes = Writes {
+        text: None,
+        unseen: Some(Author::Typed),
+        guess: None,
+    };
+
+    fn literal(text: &str) -> Writes {
+        Writes {
+            text: Some((text.to_owned(), Author::Typed)),
+            ..Writes::default()
         }
     }
 
@@ -671,18 +714,15 @@ mod tests {
 
     #[test]
     fn printf_stops_at_backslash_c() {
-        assert_eq!(
-            text("printf 'a\\cb' > x", "x"),
-            Writes::Text("a\n".to_owned())
-        );
+        assert_eq!(text("printf 'a\\cb' > x", "x"), literal("a\n"));
     }
 
     #[test]
     fn a_printf_this_does_not_follow_is_computed() {
-        assert_eq!(text("printf '%q' 'r .env' > x", "x"), Writes::Computed);
-        assert_eq!(text("printf '%*d' 3 4 > x", "x"), Writes::Computed);
-        assert_eq!(text("printf '%f' 1 > x", "x"), Writes::Computed);
-        assert_eq!(text("printf -v var x > x", "x"), Writes::Computed);
+        assert_eq!(text("printf '%q' 'r .env' > x", "x"), UNSEEN);
+        assert_eq!(text("printf '%*d' 3 4 > x", "x"), UNSEEN);
+        assert_eq!(text("printf '%f' 1 > x", "x"), UNSEEN);
+        assert_eq!(text("printf -v var x > x", "x"), UNSEEN);
     }
 
     #[test]
@@ -701,18 +741,9 @@ mod tests {
 
     #[test]
     fn a_here_document_the_shell_expands_is_computed() {
-        assert_eq!(
-            text("cat > x <<EOF\necho $HOME\nEOF", "x"),
-            Writes::Computed
-        );
-        assert_eq!(
-            text("cat > x <<EOF\necho `date`\nEOF", "x"),
-            Writes::Computed
-        );
-        assert_eq!(
-            text("cat > x <<EOF\necho \\$HOME\nEOF", "x"),
-            Writes::Computed
-        );
+        assert_eq!(text("cat > x <<EOF\necho $HOME\nEOF", "x"), UNSEEN);
+        assert_eq!(text("cat > x <<EOF\necho `date`\nEOF", "x"), UNSEEN);
+        assert_eq!(text("cat > x <<EOF\necho \\$HOME\nEOF", "x"), UNSEEN);
         // one with nothing to expand is the text; so is a quoted one with a `$`
         assert_eq!(lines("cat > x <<EOF\necho hi\nEOF", "x"), ["echo hi"]);
         assert_eq!(
@@ -739,7 +770,7 @@ mod tests {
             "cat > x <<< \"$BODY\"",
             "python3 gen.py > x",
         ] {
-            assert_eq!(text(command, "x"), Writes::Computed, "{command}");
+            assert_eq!(text(command, "x"), UNSEEN, "{command}");
         }
     }
 
@@ -755,15 +786,15 @@ mod tests {
             "cat < x",
             "sort <in >/dev/stdout",
         ] {
-            assert_eq!(text(command, "x"), Writes::Untouched, "{command}");
+            assert_eq!(text(command, "x"), Writes::default(), "{command}");
         }
     }
 
     #[test]
     fn a_stream_that_is_not_standard_output_carries_no_text() {
         // standard error is empty, and the file is made
-        assert_eq!(text("echo hi 2> x", "x"), Writes::Computed);
-        assert_eq!(text("echo hi 2>x", "x"), Writes::Computed);
+        assert_eq!(text("echo hi 2> x", "x"), UNSEEN);
+        assert_eq!(text("echo hi 2>x", "x"), UNSEEN);
         // both streams
         assert_eq!(lines("echo hi &> x", "x"), ["hi"]);
         assert_eq!(lines("echo hi >& x", "x"), ["hi"]);
@@ -778,7 +809,52 @@ mod tests {
             lines("echo a > x; echo b >> x; echo c > x", "x"),
             ["a", "b", "c"]
         );
-        assert_eq!(text("echo a > x; date >> x", "x"), Writes::Computed);
+        // what is spelled out is kept beside what is not
+        assert_eq!(
+            text("echo a > x; date >> x; echo b >> x", "x"),
+            Writes {
+                unseen: Some(Author::Typed),
+                ..literal("a\nb\n")
+            }
+        );
+    }
+
+    #[test]
+    fn a_write_is_typed_when_any_part_of_it_was() {
+        let env = ShellEnv {
+            cwd: Some(PathBuf::from("/work")),
+            home: None,
+        };
+        let work = Path::new("/work");
+        let mut written = Written::default();
+        let script = "echo a > x; date > y; echo a > \"$OUT\"";
+        written.collect(&decompose_in(script, &env), work, Author::File);
+
+        let gone = Path::new("/work/gone");
+        let author = |found: Writes| (found.text.map(|(_, by)| by), found.unseen, found.guess);
+        let file = Some(Author::File);
+        let typed = Some(Author::Typed);
+        assert_eq!(
+            author(written.find(&work.join("x"), false)),
+            (file, None, None)
+        );
+        assert_eq!(
+            author(written.find(&work.join("y"), false)),
+            (None, file, None)
+        );
+        assert_eq!(author(written.find(gone, false)), (None, None, file));
+
+        written.collect(&decompose_in(script, &env), work, Author::Typed);
+        written.collect(&decompose_in(script, &env), work, Author::File);
+        assert_eq!(
+            author(written.find(&work.join("x"), false)),
+            (typed, None, None)
+        );
+        assert_eq!(
+            author(written.find(&work.join("y"), false)),
+            (None, typed, None)
+        );
+        assert_eq!(author(written.find(gone, false)), (None, None, typed));
     }
 
     #[test]
@@ -788,18 +864,18 @@ mod tests {
         for name in ["x", "./x", "sub/../x", "/work/x", "X"] {
             assert_eq!(
                 written.find(&Path::new("/work").join(name), false),
-                Writes::Text("hi\n".to_owned()),
+                literal("hi\n"),
                 "{name}"
             );
         }
         assert_eq!(
             written.find(Path::new("/work/y"), false),
-            Writes::Text("there\n".to_owned())
+            literal("there\n")
         );
-        assert_eq!(written.find(Path::new("/work/z"), false), Writes::Untouched);
+        assert_eq!(written.find(Path::new("/work/z"), false), Writes::default());
         assert_eq!(
             written.find(Path::new("/other/x"), false),
-            Writes::Untouched
+            Writes::default()
         );
     }
 
@@ -813,13 +889,14 @@ mod tests {
             home: None,
         };
         let mut written = Written::default();
-        written.collect(&decompose_in("cd sub && echo hi > x", &env), &work);
-
-        assert_eq!(
-            written.find(&work.join("sub/x"), false),
-            Writes::Text("hi\n".to_owned())
+        written.collect(
+            &decompose_in("cd sub && echo hi > x", &env),
+            &work,
+            Author::Typed,
         );
-        assert_eq!(written.find(&work.join("x"), false), Writes::Untouched);
+
+        assert_eq!(written.find(&work.join("sub/x"), false), literal("hi\n"));
+        assert_eq!(written.find(&work.join("x"), false), Writes::default());
     }
 
     #[test]
@@ -828,11 +905,14 @@ mod tests {
 
         assert_eq!(
             written.find(Path::new("/work/gone.py"), false),
-            Writes::Computed
+            Writes {
+                guess: Some(Author::Typed),
+                ..Writes::default()
+            }
         );
         assert_eq!(
             written.find(Path::new("/work/here.py"), true),
-            Writes::Untouched
+            Writes::default()
         );
     }
 
@@ -846,16 +926,14 @@ mod tests {
                 &format!("f{index}"),
                 Path::new("/work"),
                 &command,
+                Author::Typed,
                 Some("hi".to_owned()),
             );
         }
-        assert_eq!(
-            written.find(Path::new("/work/f0"), true),
-            Writes::Text("hi\n".to_owned())
-        );
+        assert_eq!(written.find(Path::new("/work/f0"), true), literal("hi\n"));
         assert_eq!(
             written.find(Path::new("/work/other"), true),
-            Writes::Untouched
+            Writes::default()
         );
 
         // one file more than are followed
@@ -863,13 +941,17 @@ mod tests {
             "one-more",
             Path::new("/work"),
             &command,
+            Author::Typed,
             Some("hi".to_owned()),
         );
-        assert_eq!(written.find(Path::new("/work/f0"), true), Writes::Computed);
         assert_eq!(
-            written.find(Path::new("/work/other"), true),
-            Writes::Computed
+            written.find(Path::new("/work/f0"), true),
+            Writes {
+                unseen: Some(Author::Typed),
+                ..literal("hi\n")
+            }
         );
+        assert_eq!(written.find(Path::new("/work/other"), true), UNSEEN);
     }
 
     #[test]

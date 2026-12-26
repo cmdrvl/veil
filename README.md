@@ -73,15 +73,15 @@ decoded from text, a task runner that reads the file itself, and a `git add`,
 <!-- bypass-matrix:begin -->
 <!-- GENERATED from tests/bypass_matrix.rs; do not edit by hand. -->
 
-Of 219 vectors run against the real binary, **162** are blocked and **29** are still allowed: 17 can let contents out, 3 are one step of a chain that can, 7 reveal only names, sizes or counts, and 2 change a protected file and let nothing out. The rest are controls that must stay allowed.
+Of 219 vectors run against the real binary, **160** are blocked and **31** are still allowed: 19 can let contents out, 3 are one step of a chain that can, 7 reveal only names, sizes or counts, and 2 change a protected file and let nothing out. The rest are controls that must stay allowed.
 
 | Class | Vectors | Blocked | Still allowed: contents / chain step / names / write only | Sandbox expected: blocked / allowed / not addressed |
 |---|---|---|---|---|
 | Direct readers | 10 | 9 | 0 / 0 / 0 / 0 | 9 / 0 / 0 |
-| Other readers and tools | 70 | 55 | 1 / 0 / 2 / 0 | 57 / 0 / 1 |
+| Other readers and tools | 70 | 54 | 2 / 0 / 2 / 0 | 57 / 0 / 1 |
 | Shell indirection | 12 | 12 | 0 / 0 / 0 / 0 | 12 / 0 / 0 |
 | Copies and aliases | 10 | 8 | 2 / 0 / 0 / 0 | 7 / 3 / 0 |
-| Interpreters and scripts | 49 | 33 | 7 / 0 / 0 / 0 | 40 / 0 / 0 |
+| Interpreters and scripts | 49 | 32 | 8 / 0 / 0 / 0 | 40 / 0 / 0 |
 | Egress | 17 | 13 | 2 / 0 / 0 / 0 | 15 / 0 / 0 |
 | Content search | 9 | 5 | 0 / 0 / 4 / 0 | 7 / 0 / 2 |
 | Dynamic and hidden paths | 6 | 6 | 0 / 0 / 0 / 0 | 6 / 0 / 0 |
@@ -724,6 +724,25 @@ is `#!/usr/bin/sed -f` or `#!/usr/bin/awk -f`), for a file the wrapper in `uv ru
 read.py`). Options before the script (`python3 -W ignore -u read.py`) are
 skipped. The file is judged under the working directory the command runs in.
 
+**A script file is refused only for a protected path veil finds in it.** What veil
+cannot work out in one is allowed, and the audit log says what it was: a script it
+did not read (too large, too many or too deep), the rest of a script past a
+construct it cannot follow or past a limit, a sed or jq file it cannot parse, and a
+file a script writes with text veil cannot see and then runs. Everything veil could
+read around the unknown part is still judged. The record has `decision: allow`,
+`would_deny: false`, and the `reason_class` the unknown has when it is typed
+(`dynamic_path_unresolvable` or `script_too_large_to_inspect`).
+[`dynamic_args`](#dynamic-arguments) is for what was typed, a here-document and a
+script the command string itself writes included; `dynamic_args = "allow"` turns
+off the first of the two records.
+
+The cost: a script can hide a read from the hook behind something veil cannot
+resolve, such as 256 KiB of padding or a path built at run time. `cat "$1"` in a
+script always could. 0.5.0 refused these, which stopped ordinary build and deploy
+scripts and not a script written to get past it. Where that matters, use
+[`veil sandbox`](#sandboxed-commands-macos): it stops the read, whatever the text
+says.
+
 What is judged depends on the language:
 
 - Python, JavaScript and TypeScript, Ruby, Perl and R: the file opens and reads
@@ -772,10 +791,11 @@ What is judged depends on the language:
   `-e`, a `#!/usr/bin/sed -f` file run by name, and `sed -f -` with a
   here-document, here-string or `< read.sed`): read as the script on the command
   line is. The file an `r` or `R` copies in is a direct read, the file a `w`, `W`
-  or the `w` flag of `s` writes is a named path, and a script veil cannot parse,
-  or one that runs a command (the GNU `e` command or flag), is refused like a word
-  veil cannot resolve, under `[policy] dynamic_args`. A `sed -f -` that is fed
-  by a pipe is refused for the same reason.
+  or the `w` flag of `s` writes is a named path, and the command a GNU `e` spells
+  out is judged as one the script runs. A script veil cannot parse, or one that
+  runs a command, is also logged as unresolved; the same text in a here-document,
+  and a `sed -f -` that is fed by a pipe, are refused under
+  `[policy] dynamic_args`.
 - jq programs (`jq -n 'import "secret" as $d; $d'`, `jq -n -f prog.jq`): `jq`
   opens a file for a string in the program, with no slash and no extension.
   `import "x" as $d;` reads `x.json` (or `x/x.json`), and `import "x" as m;` and
@@ -787,8 +807,9 @@ What is judged depends on the language:
   read in turn,
   to the depth above, for the imports they hold, and so is the program file of
   `-f`. A prelude veil cannot read (an unterminated string, an interpolated
-  name, which jq rejects too) is refused like a word veil cannot resolve. `jq`
-  reads only the imports at the start of a program, and so does veil.
+  name, which jq rejects too) is refused like a word veil cannot resolve on the
+  command line, and logged in a file. `jq` reads only the imports at the start of
+  a program, and so does veil.
 
 A denial names the script the path was found in, and an audit record for it has
 `origin: script`. A script that is itself under a protected path is denied for
@@ -818,32 +839,25 @@ A script an earlier command of the same line writes is read as written: `echo`
 and `printf` text, a here-document or a here-string, sent to a file by `>`, `>>`
 or `tee`. If that line writes the file with text veil cannot see (a variable, a
 substitution, a pipe, a program's output) and then runs it, the run is judged
-under the `dynamic_args` stance, which refuses it by default.
+under the `dynamic_args` stance, which refuses it by default. When a script file
+does both, or did the writing, the run is logged.
 
 It also errs the other way. A path named in a comment or a docstring is judged
 like one in code, so `# was data/clients/x.csv` is denied.
 
-Shell files get 1,024 command segments each and 4,096 across the Bash call.
-The inline limit is still 64. Nested commands and stored actions count against
-the enclosing budget. File inspection also limits cumulative scanning and
-expansion work and path resolution. An opaque tail follows `dynamic_args`.
-The diagnostic identifies the limit and, where known, the first uncovered
-line and byte. A recognized protected read remains subject to its own policy.
+The shell files of one Bash call get 4,096 command segments together. The limit
+for what is typed is 64. Nested commands and stored actions count against the
+enclosing budget. File inspection also limits cumulative scanning and expansion
+work and path resolution. The record of what lies past a limit names the limit
+and, where known, the first uncovered line and byte. A script that uses up a
+limit does not stop veil from judging what is typed after it.
 
-A script veil cannot read in full is not guessed at. The limits are 256 KiB for
-one script, 16 scripts, 1 MiB of script text and 3 levels of one script
-running another for one Bash call; the work done reading a script is bounded
-too. A script past a limit is judged like a recursive copy of the directory it
-runs in: if anything protected is within reach, it is denied with
-`reason_class: script_too_large_to_inspect`; if nothing is, it is allowed and
-the audit log records that it was not read. `veil audit --class
-script_too_large_to_inspect` lists them. Under `[policy] default = "warn"` or
-`"log"` a denial is an allow with its reason, as for every other class.
-
-Two costs follow. A bundled script over 256 KiB (a minified Node bundle, for
-instance) that runs from a directory holding a protected path is denied, and
-there is no setting for the limit yet. Split the script, move it out of reach of
-the protected path, or run the work through an authorized spine tool.
+Script files are not read past 256 KiB for one script, 16 scripts, 1 MiB of
+script text and 3 levels of one script running another for one Bash call. `veil
+audit --class script_too_large_to_inspect` lists those that were not. A script
+past a limit that the command string itself writes (a here-document of 300 KiB)
+is judged like a recursive copy of the directory it runs in: denied if anything
+protected is within reach, and otherwise allowed and recorded.
 
 ### Piped Scripts
 
