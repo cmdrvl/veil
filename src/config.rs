@@ -123,8 +123,9 @@ pub struct SpineConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PolicyConfig {
     pub default: PolicyMode,
-    /// Egress attempts have an independent transition mode so their rollout
-    /// does not soften direct protected-file reads.
+    /// The rule for sending a protected file, apart from the one for reading it
+    /// (`default`). It decides alone only for a command that sends and shows
+    /// nothing; any other egress command gets the stricter of the two.
     pub egress: Option<PolicyMode>,
     pub audit_log: bool,
     pub audit_path: PathBuf,
@@ -802,7 +803,7 @@ impl Config {
 
 /// How much a policy mode holds back: `deny` refuses, `warn` tells and lets
 /// through, `log` only records.
-fn strictness(mode: &PolicyMode) -> u8 {
+pub(crate) fn strictness(mode: &PolicyMode) -> u8 {
     match mode {
         PolicyMode::Deny => 2,
         PolicyMode::Warn => 1,

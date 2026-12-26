@@ -696,6 +696,7 @@ fn extraction(program: &str, name: &str, source: ScriptSource) -> CommandExtract
         dynamic_strict: false,
         assigned_paths: Vec::new(),
         egress: false,
+        only_sends: false,
         script: Some(source),
         write_targets: Vec::new(),
         redirect_targets: Vec::new(),

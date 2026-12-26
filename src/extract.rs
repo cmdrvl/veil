@@ -152,6 +152,10 @@ pub struct CommandExtraction {
     /// `aws`, a mail client...). A protected path it names is an egress
     /// attempt, which the audit log records as such (bd-x8o).
     pub egress: bool,
+    /// An egress command in a form that prints none of what it is given and
+    /// leaves no copy here, so `[policy] egress` alone decides (bd-30b.9). False
+    /// where the program may be another by the same name.
+    pub only_sends: bool,
     /// The script file this command came from, when it is not one the person
     /// typed: veil read a script an interpreter was asked to run and these are
     /// the paths in it (bd-1bk).
@@ -224,6 +228,7 @@ impl CommandExtraction {
             dynamic_strict: false,
             assigned_paths: Vec::new(),
             egress: false,
+            only_sends: false,
             script: None,
             write_targets: Vec::new(),
             redirect_targets: Vec::new(),
@@ -345,6 +350,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
             dynamic_strict: true,
             assigned_paths,
             egress: false,
+            only_sends: false,
             script: None,
             write_targets: Vec::new(),
             redirect_targets: redirect_targets(command, cwd),
@@ -530,6 +536,11 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
             || inline_refusal.is_some(),
         assigned_paths,
         egress: egress::is_egress(program, args) || egress::is_egress(program, &handed),
+        // `./curl` may be any program, and so may `curl` where the line changes
+        // what names run
+        only_sends: !program.contains('/')
+            && !command.lookup_changed
+            && egress::only_sends(program, &handed),
         script: None,
         write_targets: write_targets(&command.argv, cwd, home_directory().as_deref()),
         redirect_targets: redirect_targets(command, cwd),

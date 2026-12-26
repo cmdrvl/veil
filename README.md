@@ -654,6 +654,35 @@ anything try to leave". `--class` also takes a `reason_class` (`direct_read`,
 `script_too_large_to_inspect`, `redirect_write`), and an unknown class is an
 error, not an empty list.
 
+#### Reading And Sending
+
+veil has two rules, and each has its own setting:
+
+| Rule | Question | Setting |
+|---|---|---|
+| Reading | Would this put a protected file in the agent's context, or in a copy no rule covers? | `[policy] default`, `VEIL_POLICY` |
+| Sending | Would this send a protected file somewhere? | `[policy] egress`, `VEIL_EGRESS_POLICY` |
+
+Both refuse by default, and `egress` follows `default` until it is set. An upload
+shows the agent nothing, so an operator who wants veil to guard only what the
+agent sees sets `egress = "log"`: an upload is then allowed, and
+`veil audit --class egress` still lists it.
+
+Many programs that send also read: `curl file:///x` and `rclone cat x` print a
+file, and `rsync x y` copies it. So `egress` decides alone only for a form veil
+knows to send and do nothing else: `scp` and `rsync` to a remote, `aws s3 cp`,
+`mv` and `sync` to `s3://`, `gsutil` and `rclone` copies to a remote,
+`az storage` uploads, `gh release upload` and `create`, `gh gist create`, `curl`
+and `wget` posting or uploading, `nc host port`, `mail` and `mutt`. Any other
+form gets the stricter of the two rules. So does a known form with an option veil
+does not know to be harmless (`curl -v`, `scp -F`), one run by a path (`./curl`),
+and one on a line that changes what names run (`AWS_PROFILE=x aws ...`; use
+`aws --profile x`). What the other end answers, and a file fetched back later
+under another name, are not judged.
+
+veil does not decide which destinations are allowed, and keeps no list of them:
+see [Boundary With Outbound Screening](#boundary-with-outbound-screening).
+
 veil also finds the file when the command hides it inside a longer word: curl's
 `-F name=@file;type=text/csv`, `--data-urlencode name@file`,
 `--cert file:password`, `gh release upload tag file#label`, and the `put`,
@@ -1285,6 +1314,10 @@ safe_patterns = [
 # (either a classified-sensitive file anywhere, or any unknown file inside an
 # explicitly protected directory)
 default = "deny"           # deny | warn | log
+# What to do when a command sends a protected file somewhere and shows none of
+# it (see Reading And Sending). Unset, it follows `default`. Also set by
+# VEIL_EGRESS_POLICY.
+# egress = "deny"          # deny | warn | log
 audit_log = true           # Log all access attempts
 audit_path = "~/.cmdrvl/logs/veil/audit.jsonl"  # default; outside repo
 # What to do with a command whose arguments veil cannot resolve to a path
@@ -1617,6 +1650,18 @@ Use the split this way:
   body text.
 - external send-policy / disclosure service: enforce account, counterpart, and
   disclosure policy before a send action is allowed.
+
+The companion tools divide it the same way:
+
+| Tool | Decides | Stops |
+|---|---|---|
+| `veil` | whether a tool call on this machine reads or sends a protected file | the tool call, before it runs |
+| [`portal`](https://github.com/cmdrvl/portal) | whether a described crossing (destination, classification, approval) meets a policy | nothing by itself: the caller asks, and acts on the answer |
+| [`airlock`](https://github.com/cmdrvl/airlock) | what may go in a request to a model, and what did | a model request that goes through its gate |
+
+veil does not call `portal`: a protected file is refused whatever its destination,
+unless the operator relaxes `[policy] egress`. Neither of the other two sees an
+`scp` or an `aws s3 cp`.
 
 Do not extend `veil` into a generic outbound content moderator. If the outbound
 body is already in the agent context, `veil` is no longer the right abstraction.

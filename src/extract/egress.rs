@@ -13,6 +13,7 @@ use std::net::Ipv6Addr;
 
 use super::command_name;
 use super::decompose::{PROCESS_SUBSTITUTION, SUBSTITUTION};
+use super::transfer::is_remote;
 
 /// Programs whose purpose is to send. Any protected path one of them is given
 /// is on its way off the machine, whatever the option that carries it.
@@ -50,13 +51,299 @@ fn opens_mail(args: &[String]) -> bool {
     })
 }
 
+/// The options a sending form may have. One that is not here may print the file
+/// (`curl -v`, `scp -F`) or change what the form does.
+#[derive(Default)]
+struct Sending {
+    /// Short options with no value, and those with one.
+    flags: &'static str,
+    valued: &'static str,
+    long_flags: &'static [&'static str],
+    long_valued: &'static [&'static str],
+}
+
+impl Sending {
+    /// The words of `args` that are neither options nor their values. `None`
+    /// where an option is not one of these, or a word is standard output.
+    fn operands<'a>(&self, args: &'a [String]) -> Option<Vec<&'a str>> {
+        let mut operands = Vec::new();
+        let mut words = args.iter().map(String::as_str);
+
+        while let Some(word) = words.next() {
+            if word == "--" {
+                operands.extend(words);
+                break;
+            }
+            if let Some(long) = word.strip_prefix("--") {
+                let (name, attached) = match long.split_once('=') {
+                    Some((name, _)) => (name, true),
+                    None => (long, false),
+                };
+                if self.long_valued.contains(&name) {
+                    if !attached {
+                        words.next()?;
+                    }
+                } else if !self.long_flags.contains(&name) {
+                    return None;
+                }
+            } else if let Some(cluster) = word.strip_prefix('-') {
+                let end = cluster.find(|letter| !self.flags.contains(letter));
+                match end.map(|at| &cluster[at..]) {
+                    None if cluster.is_empty() => return None,
+                    None => {}
+                    Some(rest) if rest.starts_with(|first| self.valued.contains(first)) => {
+                        // `-d@x`, or the next word
+                        if rest.chars().nth(1).is_none() {
+                            words.next()?;
+                        }
+                    }
+                    Some(_) => return None,
+                }
+            } else {
+                operands.push(word);
+            }
+        }
+        Some(operands)
+    }
+}
+
+const SEND_CURL: Sending = Sending {
+    flags: "sSfLkgO",
+    valued: "FTdXHuomA",
+    long_flags: &[
+        "silent",
+        "show-error",
+        "fail",
+        "fail-with-body",
+        "location",
+        "insecure",
+        "compressed",
+        "remote-name",
+    ],
+    long_valued: &[
+        "form",
+        "form-string",
+        "upload-file",
+        "data",
+        "data-ascii",
+        "data-binary",
+        "data-raw",
+        "data-urlencode",
+        "json",
+        "request",
+        "header",
+        "user",
+        "user-agent",
+        "output",
+        "url",
+        "max-time",
+        "connect-timeout",
+        "retry",
+    ],
+};
+
+const SEND_WGET: Sending = Sending {
+    flags: "q",
+    valued: "O",
+    long_flags: &["quiet"],
+    long_valued: &["post-file", "post-data", "body-file", "method", "header"],
+};
+
+const SEND_SCP: Sending = Sending {
+    flags: "rpqCB346",
+    valued: "PliJc",
+    long_flags: &[],
+    long_valued: &[],
+};
+
+const SEND_RSYNC: Sending = Sending {
+    flags: "avzrlptgoDhPnuqiSHAXWxcmR",
+    valued: "",
+    long_flags: &[
+        "archive",
+        "verbose",
+        "compress",
+        "recursive",
+        "relative",
+        "update",
+        "checksum",
+        "partial",
+        "progress",
+        "stats",
+        "dry-run",
+        "quiet",
+        "human-readable",
+        "itemize-changes",
+        "delete",
+        "delete-after",
+        "delete-excluded",
+        "mkpath",
+    ],
+    long_valued: &["exclude", "include", "chmod", "timeout", "bwlimit", "port"],
+};
+
+const SEND_AWS: Sending = Sending {
+    flags: "",
+    valued: "",
+    long_flags: &[
+        "recursive",
+        "quiet",
+        "delete",
+        "dryrun",
+        "size-only",
+        "exact-timestamps",
+        "only-show-errors",
+        "no-progress",
+        "follow-symlinks",
+        "no-follow-symlinks",
+        "no-cli-pager",
+    ],
+    long_valued: &[
+        "profile",
+        "region",
+        "endpoint-url",
+        "acl",
+        "exclude",
+        "include",
+        "sse",
+        "sse-kms-key-id",
+        "storage-class",
+        "content-type",
+        "cache-control",
+    ],
+};
+
+const SEND_GSUTIL: Sending = Sending {
+    flags: "mqrRnd",
+    valued: "",
+    long_flags: &[],
+    long_valued: &[],
+};
+
+const SEND_RCLONE: Sending = Sending {
+    flags: "vPqn",
+    valued: "",
+    long_flags: &["verbose", "progress", "quiet", "dry-run"],
+    long_valued: &["transfers", "checkers", "exclude", "include"],
+};
+
+const SEND_AZ: Sending = Sending {
+    flags: "",
+    valued: "fcnsd",
+    long_flags: &["no-progress"],
+    long_valued: &[
+        "file",
+        "source",
+        "container-name",
+        "container",
+        "name",
+        "destination",
+        "destination-path",
+        "account-name",
+        "auth-mode",
+        "overwrite",
+        "subscription",
+        "pattern",
+    ],
+};
+
+const SEND_GH: Sending = Sending {
+    flags: "dpw",
+    valued: "RtnF",
+    long_flags: &[
+        "clobber",
+        "draft",
+        "prerelease",
+        "public",
+        "web",
+        "generate-notes",
+    ],
+    long_valued: &["repo", "title", "notes", "notes-file", "target", "desc"],
+};
+
+const SEND_MAIL: Sending = Sending {
+    flags: "nti",
+    valued: "asbcr",
+    long_flags: &[],
+    long_valued: &[],
+};
+
+const SEND_NC: Sending = Sending {
+    flags: "N",
+    valued: "wq",
+    long_flags: &[],
+    long_valued: &[],
+};
+
+/// Whether this form of `program`, one [`is_egress`] names, only sends what it
+/// is given: it prints none of it and leaves no copy here. `[policy] egress`
+/// speaks for these (bd-30b.9). Most senders also read (`curl file:///x`,
+/// `rclone cat x`, `rsync x y`), so what is not a known form is held to the
+/// rule for reads as well. Where it sends is not judged, nor what comes back.
+pub(super) fn only_sends(program: &str, args: &[String]) -> bool {
+    let name = command_name(program);
+    let options = match name {
+        "curl" => SEND_CURL,
+        "wget" => SEND_WGET,
+        "scp" => SEND_SCP,
+        "rsync" => SEND_RSYNC,
+        "aws" => SEND_AWS,
+        "gsutil" => SEND_GSUTIL,
+        "rclone" => SEND_RCLONE,
+        "az" => SEND_AZ,
+        "gh" => SEND_GH,
+        "mail" | "mailx" | "mutt" | "sendmail" | "msmtp" => SEND_MAIL,
+        "nc" | "ncat" | "netcat" => SEND_NC,
+        "open" => return opens_mail(args),
+        _ => return false,
+    };
+    let Some(operands) = options.operands(args) else {
+        return false;
+    };
+
+    match (name, operands.as_slice()) {
+        ("curl" | "wget", _) => !args
+            .iter()
+            .any(|arg| arg.to_ascii_lowercase().contains("file:")),
+        ("scp" | "rsync", [_, .., to]) => is_remote(to),
+        ("aws", ["s3", "cp" | "mv" | "sync", _, to]) => to.starts_with("s3://"),
+        ("gsutil", ["cp" | "mv" | "rsync", _, .., to]) => {
+            to.starts_with("gs://") || to.starts_with("s3://")
+        }
+        // `:local:x` is a remote that is this machine
+        ("rclone", ["copy" | "copyto" | "move" | "moveto" | "sync", _, to]) => {
+            is_remote(to) && !to.starts_with(':')
+        }
+        ("az", ["storage", "blob" | "file", "upload" | "upload-batch", ..])
+        | ("gh", ["release", "upload" | "create", ..] | ["gist", "create", ..])
+        | ("mail" | "mailx" | "mutt" | "sendmail" | "msmtp", _)
+        | ("nc" | "ncat" | "netcat", [_, _]) => true,
+        _ => false,
+    }
+}
+
 /// Files `program` names inside a word that veil takes whole.
 pub(super) fn operand_paths(program: &str, args: &[String]) -> Vec<String> {
     match command_name(program) {
         "curl" => curl_operands(args),
         "gh" => gh_operands(args),
+        "aws" => aws_operands(args),
         _ => Vec::new(),
     }
+}
+
+/// The files `aws` reads a value from: `--payload file://x.json`, `fileb://x`.
+/// What follows is a path as it stands, so it may be relative.
+fn aws_operands(args: &[String]) -> Vec<String> {
+    args.iter()
+        .map(|arg| arg.split_once('=').map_or(arg.as_str(), |(_, value)| value))
+        .filter_map(|value| {
+            value
+                .strip_prefix("file://")
+                .or_else(|| value.strip_prefix("fileb://"))
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The short and long options of a web client that take no value, so the word
@@ -543,6 +830,65 @@ mod tests {
         for program in ["cat", "cp", "tar", "git", "ssh", "python3", "sed", "ls"] {
             assert!(!is_egress(program, &[]), "{program}");
         }
+    }
+
+    #[test]
+    fn a_form_with_an_option_that_is_not_known_does_not_only_send() {
+        for line in [
+            "scp a host:b",
+            "scp -rP 22 a b host:c",
+            "scp -P22 a host:c",
+            "scp -- -a host:c",
+            "rsync -az --exclude x --delete ./ host:b",
+            "rsync a rsync://host/b",
+            "aws s3 sync . s3://b --exclude=x",
+            "rclone sync . r:x -P",
+            "curl -sSXPOST -d @a https://h",
+            "curl --data @a --url https://h",
+            "gh release create v1 a -t x",
+            "nc -w 3 h 80",
+        ] {
+            let line = words(line);
+            assert!(only_sends(&line[0], &line[1..]), "{line:?}");
+        }
+        for line in [
+            "scp a b",
+            "scp a",
+            "scp host:a b",
+            "scp -v a host:b",
+            "scp -oX=y a host:b",
+            "scp -P",
+            "rsync -e ssh a host:b",
+            "rsync a $DEST",
+            "aws s3 cp a -",
+            "aws s3 cp a s3://b --debug",
+            "aws s3 cp s3://b/a a",
+            "aws s3api put-object --body a",
+            "rclone copy a :local:b",
+            "curl -sv -d @a https://h",
+            "curl -d @a File:///b",
+            "curl -d",
+            "gh api -F a=@b x",
+            "nc -l 80",
+            "osascript -e Mail",
+            "sftp h",
+            "cat a",
+        ] {
+            let line = words(line);
+            assert!(!only_sends(&line[0], &line[1..]), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn aws_names_a_file_by_a_relative_address() {
+        assert_eq!(
+            operands(
+                "aws",
+                "lambda invoke --payload file://a.json --x=fileb://b/c d"
+            ),
+            ["a.json", "b/c"]
+        );
+        assert!(operands("aws", "s3 cp a s3://b").is_empty());
     }
 
     #[test]

@@ -209,6 +209,7 @@
     { "name": "VEIL_SAFE_PATTERNS", "description": "Comma-separated [allowlist] safe patterns (overrides config files)" },
     { "name": "VEIL_SPINE_TOOLS", "description": "Comma-separated [spine] authorized_tools (overrides config files)" },
     { "name": "VEIL_POLICY", "description": "Default policy mode: deny, warn or log" },
+    { "name": "VEIL_EGRESS_POLICY", "description": "Policy mode for a command that only sends a protected file: deny, warn or log. Follows the default mode when unset" },
     { "name": "VEIL_AUDIT_LOG", "description": "Enable or disable audit logging (true/false)" },
     { "name": "VEIL_AUDIT_PATH", "description": "Audit log file path" },
     { "name": "CLAUDE_CODE_SESSION_ID", "description": "Set by Claude Code. A direct-mode veil exec records it, and only a Read or Grep from that session uses the entry unless it was made with --persist" }

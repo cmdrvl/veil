@@ -636,8 +636,14 @@ fn evaluate_commands(
 
     for command in commands {
         let mut command_config = config.clone();
-        if command.egress {
-            command_config.policy.default = config.policy.egress_mode().clone();
+        // A sender that may also print the file, or copy it here, is held to the
+        // rule for reads too: the stricter of the two (bd-30b.9).
+        let sending = config.policy.egress_mode();
+        if command.egress
+            && (command.only_sends
+                || config::strictness(sending) > config::strictness(&config.policy.default))
+        {
+            command_config.policy.default = sending.clone();
         }
 
         // A script that is itself a protected path is denied where it was named

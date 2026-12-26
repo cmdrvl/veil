@@ -66,7 +66,7 @@ fn has_long(args: &[String], names: &[&str]) -> bool {
 }
 
 /// `host:path`, `host::module`, `s3://bucket`: a colon ahead of any slash.
-fn is_remote(word: &str) -> bool {
+pub(super) fn is_remote(word: &str) -> bool {
     word.split('/').next().unwrap_or_default().contains(':')
 }
 
