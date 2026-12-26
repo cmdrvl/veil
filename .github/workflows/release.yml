@@ -97,6 +97,14 @@ jobs:
           echo "asset_name=${archive_stem}.tar.gz" >> "${GITHUB_OUTPUT}"
           echo "asset_path=dist/${archive_stem}.tar.gz" >> "${GITHUB_OUTPUT}"
 
+      - name: Check data-practice decisions from the packaged executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf "${{ steps.package.outputs.asset_path }}" -C "$RUNNER_TEMP"
+          export VEIL_PRACTICE_BINARY="$RUNNER_TEMP/veil-${GITHUB_REF_NAME}-${{ matrix.archive_suffix }}/veil"
+          cargo test --locked --test data_practice -- --nocapture
+
       - name: Upload packaged artifact
         uses: actions/upload-artifact@v4
         with:

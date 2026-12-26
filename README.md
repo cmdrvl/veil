@@ -408,6 +408,14 @@ local receipt establishes what the model received.
 
 ## Release Automation
 
+The release workflow checks the hook decisions of each packaged executable
+against the data-practice fixtures before publishing. Run `cargo test --locked
+--test data_practice -- --nocapture` to exercise the same examples locally.
+Set `VEIL_PRACTICE_ROOT` to a workspace containing the CMD+RVL checkouts to
+include the real scripts. Set `VEIL_PRACTICE_BINARY` to an absolute path to
+check a particular build. The test sends hook inputs and uses an isolated
+policy. It does not run the commands in those inputs.
+
 Tagged `v*` releases build the four supported tarballs, publish
 `veil-<tag>-SHA256SUMS`, then update `cmdrvl/homebrew-tap` from that published
 checksum asset. Configure `HOMEBREW_TAP_TOKEN` with write access to the tap
