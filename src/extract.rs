@@ -983,10 +983,9 @@ fn argv_path_words(
     // jq opens what the imports of its program name, which are in `named`, and
     // no other string in it (bd-30b.14)
     let jq_program = (jq::is_jq(command_name(program))
-        && config_writes::is_system_program(program)
-        && !command.lookup_changed)
-        .then(|| jq::command_line(handed).program)
-        .flatten();
+        && config_writes::is_system_program(program))
+    .then(|| jq::command_line(handed).program)
+    .flatten();
     let mut options_ended = false;
 
     // a line with no program starts with its redirection: `{ date; } >x.csv`

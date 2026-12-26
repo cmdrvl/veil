@@ -344,7 +344,8 @@ fn a_string_in_the_filter_is_not_a_file_jq_reads() {
     write(
         &repo,
         "report.sh",
-        "jq -n --arg n \"$1\" '{n: $n, file: \"data/clients/holdings.json\"}'\n",
+        "say() { echo \"$1\"; }\n\
+         jq -n --arg n \"$1\" '{n: $n, file: \"data/clients/holdings.json\"}'\n",
     );
     write(
         &repo,
@@ -354,7 +355,7 @@ fn a_string_in_the_filter_is_not_a_file_jq_reads() {
     write(
         &repo,
         "renames.sh",
-        "jq() { cat \"$2\"; }\njq -n '\"data/clients/holdings.json\"'\n",
+        "jq() { cat \"$2\"; }\njq -n data/clients/holdings.json\n",
     );
 
     assert_allowed(
@@ -379,7 +380,7 @@ fn a_string_in_the_filter_is_not_a_file_jq_reads() {
         "jq '\"a\"' notes.json data/clients/holdings.json",
         // not jq, or no telling what it is
         "./jq -n '{file: \"data/clients/holdings.json\"}'",
-        "jq() { cat \"$2\"; }; jq -n '\"data/clients/holdings.json\"'",
+        "jq() { cat \"$2\"; }; jq -n data/clients/holdings.json",
         "bash reads.sh",
         "bash renames.sh",
     ] {
