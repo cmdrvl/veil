@@ -35,6 +35,7 @@ pub const DIRECTORY_SCOPE_MAX_ENTRIES: usize = 200_000;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvaluationInput {
     pub tool: ToolKind,
+    pub search_suffix: Option<String>,
     pub path: PathBuf,
     pub exposure: PathExposure,
     pub spine_invocation: Option<SpineInvocation>,
@@ -61,6 +62,7 @@ impl EvaluationInput {
         Self {
             tool,
             path: path.into(),
+            search_suffix: None,
             exposure,
             spine_invocation: None,
             argv_command: None,
@@ -536,11 +538,16 @@ fn directory_scope_with(
         return None;
     }
 
-    let scan = matcher.scan_directory_with(&input.path, max_entries, |path| {
-        registry
-            .classify_with_policy(path, matcher, matcher.is_safe(path))
-            .is_some()
-    });
+    let scan = matcher.scan_directory_filtered(
+        &input.path,
+        max_entries,
+        input.search_suffix.as_deref(),
+        |path| {
+            registry
+                .classify_with_policy(path, matcher, matcher.is_safe(path))
+                .is_some()
+        },
+    );
 
     // A copy, an archive, an image build or an upload shows the agent nothing. A
     // directory that is itself protected is refused all the same: its files
@@ -550,6 +557,7 @@ fn directory_scope_with(
     {
         let holds = match &scan {
             DirectoryScan::Clear => return None,
+            DirectoryScan::Unreadable => Some("a directory that could not be inspected".to_owned()),
             DirectoryScan::Protected(found) if *found == input.path => None,
             DirectoryScan::Protected(_) => {
                 Some("a directory that holds protected paths".to_owned())
@@ -572,6 +580,10 @@ fn directory_scope_with(
 
     let (reason, remediation) = match (scan, input.argv_command.as_deref()) {
         (DirectoryScan::Clear, _) => return None,
+        (DirectoryScan::Unreadable, _) => (
+            "veil could not inspect every entry in this directory and cannot verify the search filter".to_owned(),
+            DIRECTORY_SEARCH_REMEDIATION,
+        ),
         (DirectoryScan::Protected(_), None) => (
             "a content search of this directory would read protected paths, and is blocked by \
              policy default"
@@ -1709,6 +1721,10 @@ mod tests {
             None,
             "the same directory is fine once the budget covers it"
         );
+        let mut filtered = input;
+        filtered.search_suffix = Some("yml".to_owned());
+        assert!(directory_scope_decision(&filtered, &fixture_config(), 3).is_some());
+        assert!(directory_scope_decision(&filtered, &fixture_config(), 5).is_none());
     }
 
     #[cfg(unix)]

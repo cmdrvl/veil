@@ -147,6 +147,56 @@ fn audit_records_at(path: &Path) -> Vec<Value> {
 }
 
 #[test]
+fn positive_extension_filters_only_narrow_recursive_searches() {
+    let repo = repo("filtered");
+    fs::write(repo.root.join("src/model.yml"), "watermark: true").unwrap();
+    fs::write(repo.root.join("src/model.py"), "watermark = True").unwrap();
+    fs::write(repo.root.join("src/local.db"), "fixture").unwrap();
+    for command in [
+        "rg -n watermark . -g '*.yml'",
+        "rg --glob='*.py' watermark src",
+        "cd src && rg -g '*.yml' watermark .",
+    ] {
+        assert!(!bash(&repo, command).denied(), "{command}");
+    }
+    let filtered = || {
+        grep(
+            &repo,
+            json!({"path": ".", "pattern":"watermark", "glob":"*.yml"}),
+        )
+    };
+    assert!(!filtered().denied());
+    for command in [
+        "rg watermark . -g '*.yml' -g '*.csv'",
+        "rg watermark . -g '!*.csv'",
+        "rg watermark . -g '*.yml' -L",
+        "rg watermark . -g '*.yml' --iglob '*.CSV'",
+        "rg watermark . -g '*.yml' data/clients/holdings.csv",
+        "rg watermark . -g '*.yml' && cat data/clients/holdings.csv",
+        "rg watermark . -g '*.yml' -g '!*.csv'",
+    ] {
+        assert!(bash(&repo, command).denied(), "{command}");
+    }
+    assert!(
+        grep(
+            &repo,
+            json!({"pattern":"x", "path":"data/clients/holdings.csv","glob":"*.yml"})
+        )
+        .denied()
+    );
+    std::os::unix::fs::symlink(
+        repo.root.join("data/clients/holdings.csv"),
+        repo.root.join("src/link.yml"),
+    )
+    .unwrap();
+    assert!(filtered().denied());
+    assert!(bash(&repo, "rg watermark src -g '*.yml'").denied());
+    fs::write(repo.root.join("data/clients/protected.py"), "fixture").unwrap();
+    assert!(bash(&repo, "rg watermark . -g '*.py'").denied());
+    assert!(bash(&repo, "rg watermark . -g '*.PY'").denied());
+}
+
+#[test]
 fn grep_content_search_of_a_directory_holding_protected_data_is_denied() {
     let repo = repo("grep-deny");
     let root = repo.root.to_string_lossy().into_owned();

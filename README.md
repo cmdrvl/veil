@@ -503,10 +503,12 @@ protected by `[sensitivity] protected` or a built-in sensitivity pack. Searches
 that return only file names or counts (Grep `output_mode` of
 `files_with_matches` or `count`; `grep -l`, `-L`, `-c`, `rg --files`) stay
 allowed and are written to the audit log. Two
-limits to know about: the Grep tool's `glob` and `type` filters are not
-honored, so a search of a directory that holds protected data is denied even
-if the filter would have skipped it (search a narrower path instead); and a
-directory with more than 200,000 entries is refused rather than assumed clean.
+limits to know about: for Grep and simple `rg` searches, one positive extension
+glob such as `*.yml` narrows the walk to matching regular files. Veil includes
+case variants, checks symlinks separately, and still checks explicitly named
+files. Multiple globs, type filters, follow flags and unsupported options
+retain the full walk. Veil does not assume ignore files exclude a protected
+path. A directory with more than 200,000 entries is refused rather than assumed clean.
 The walk also checks visited paths against the built-in sensitivity packs,
 including `.env` and key files. The 200,000-entry limit bounds how many entries
 it inspects; it is not a wall-clock latency guarantee, which depends on the

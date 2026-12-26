@@ -682,6 +682,7 @@ fn named_paths(names: &[String], cwd: &Path) -> Vec<ArgvPath> {
 fn extraction(program: &str, name: &str, source: ScriptSource) -> CommandExtraction {
     CommandExtraction {
         origin: Origin::Script,
+        search_suffix: None,
         argv: vec![program.to_owned(), name.to_owned()],
         exposure: PathExposure::None,
         candidates: Vec::new(),

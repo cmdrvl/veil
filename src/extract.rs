@@ -88,6 +88,7 @@ pub enum DirectoryUse {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PathExtraction {
     pub exposure: PathExposure,
+    pub search_suffix: Option<String>,
     pub candidates: Vec<PathBuf>,
 }
 
@@ -95,6 +96,7 @@ impl PathExtraction {
     fn none() -> Self {
         Self {
             exposure: PathExposure::None,
+            search_suffix: None,
             candidates: Vec::new(),
         }
     }
@@ -117,6 +119,8 @@ pub fn extract_read_or_grep_paths(tool: ToolKind, raw_args: &str, cwd: &Path) ->
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommandExtraction {
     pub origin: Origin,
+    /// A single positive extension glob, valid only during recursive walks.
+    pub search_suffix: Option<String>,
     /// The command's words, for the checks that look at the command rather than
     /// at a path (an authorized spine tool). Empty for Read and Grep, and for
     /// text that could not be analysed.
@@ -231,6 +235,7 @@ impl CommandExtraction {
             origin: Origin::Top,
             argv: Vec::new(),
             exposure: extraction.exposure,
+            search_suffix: extraction.search_suffix,
             candidates: extraction.candidates,
             argv_paths: Vec::new(),
             argv_exposure: PathExposure::None,
@@ -352,6 +357,7 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
         return CommandExtraction {
             origin: command.origin,
             argv: Vec::new(),
+            search_suffix: None,
             exposure: PathExposure::None,
             candidates: Vec::new(),
             argv_paths: Vec::new(),
@@ -547,6 +553,16 @@ fn command_extraction(command: &SimpleCommand, cwd: &Path, names_stand: bool) ->
     CommandExtraction {
         origin: command.origin,
         argv: command.argv.clone(),
+        search_suffix: (program == "rg"
+            && names_stand
+            && !command.lookup_changed
+            && command.computed.is_empty()
+            && command.patterns.is_empty()
+            && command.redirects_in.is_empty()
+            && args == handed
+            && std::env::var_os("RIPGREP_CONFIG_PATH").is_none())
+        .then(|| rg_search_suffix(&handed))
+        .flatten(),
         exposure,
         candidates,
         argv_paths,
@@ -1286,6 +1302,7 @@ fn extract_read_path(raw_value: &Value, cwd: &Path) -> PathExtraction {
 
     PathExtraction {
         exposure: PathExposure::ReadsContents,
+        search_suffix: None,
         candidates: vec![path],
     }
 }
@@ -1302,8 +1319,40 @@ fn extract_grep_path(raw_value: &Value, cwd: &Path) -> PathExtraction {
 
     PathExtraction {
         exposure: grep_exposure(raw_value),
+        search_suffix: raw_value
+            .get("type")
+            .is_none()
+            .then(|| string_field(raw_value, "glob").and_then(extension_glob))
+            .flatten(),
         candidates: vec![path],
     }
+}
+
+fn extension_glob(pattern: &str) -> Option<String> {
+    let suffix = pattern.strip_prefix("*.")?;
+    (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| suffix.to_owned())
+}
+
+// A second glob can widen the search. Fall back to the whole tree for
+// unknown options, followed symlinks, pattern files and case overrides.
+fn rg_search_suffix(args: &[String]) -> Option<String> {
+    let mut words = args.iter().map(String::as_str);
+    let mut suffix = None;
+    while let Some(word) = words.next() {
+        let glob = match word {
+            "-g" | "--glob" => words.next()?,
+            "-n" | "-i" | "-ni" | "-in" | "-F" | "--line-number" | "--ignore-case" => continue,
+            _ if word.starts_with("--glob=") => word.strip_prefix("--glob=")?,
+            _ if word.starts_with('-') => return None,
+            _ => continue,
+        };
+        if suffix.is_some() {
+            return None;
+        }
+        suffix = Some(extension_glob(glob)?);
+    }
+    suffix
 }
 
 fn string_field<'a>(raw_value: &'a Value, field: &str) -> Option<&'a str> {

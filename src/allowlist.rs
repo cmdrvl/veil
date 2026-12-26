@@ -168,6 +168,19 @@ impl SafePathMatcher {
         &self,
         directory: &Path,
         max_entries: usize,
+        is_sensitive: F,
+    ) -> DirectoryScan
+    where
+        F: FnMut(&Path) -> bool,
+    {
+        self.scan_directory_filtered(directory, max_entries, None, is_sensitive)
+    }
+
+    pub(crate) fn scan_directory_filtered<F>(
+        &self,
+        directory: &Path,
+        max_entries: usize,
+        suffix: Option<&str>,
         mut is_sensitive: F,
     ) -> DirectoryScan
     where
@@ -185,23 +198,38 @@ impl SafePathMatcher {
         });
         let mut pending = VecDeque::from([directory.to_path_buf()]);
         let mut inspected = 0usize;
+        let suffix = suffix.map(|ext| format!(".{ext}"));
 
         while let Some(current) = pending.pop_front() {
-            if self.is_safe(current.join(DIRECTORY_PROBE)) || is_sensitive(&current) {
+            if (suffix.is_none() && self.is_safe(current.join(DIRECTORY_PROBE)))
+                || is_sensitive(&current)
+            {
                 return DirectoryScan::Protected(current);
             }
 
             let Ok(entries) = fs::read_dir(&current) else {
+                if suffix.is_some() {
+                    return DirectoryScan::Unreadable;
+                }
                 continue;
             };
 
-            for entry in entries.flatten() {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    if suffix.is_some() {
+                        return DirectoryScan::Unreadable;
+                    }
+                    continue;
+                };
                 inspected += 1;
                 if inspected > max_entries {
                     return DirectoryScan::Unverified { max_entries };
                 }
 
                 let Ok(kind) = entry.file_type() else {
+                    if suffix.is_some() {
+                        return DirectoryScan::Unreadable;
+                    }
                     continue;
                 };
 
@@ -209,10 +237,20 @@ impl SafePathMatcher {
                     pending.push_back(entry.path());
                 } else {
                     let path = entry.path();
+                    if let Some(suffix) = &suffix
+                        && kind.is_file()
+                        && !has_suffix(&entry.file_name(), suffix)
+                    {
+                        continue;
+                    }
                     let classified = is_sensitive(&path)
                         || (kind.is_symlink()
                             && fs::canonicalize(&path).is_ok_and(|target| is_sensitive(&target)));
-                    let matched_pattern = file_patterns && self.matches_file_pattern(&path);
+                    let matched_pattern = if suffix.is_some() {
+                        self.is_safe(&path)
+                    } else {
+                        file_patterns && self.matches_file_pattern(&path)
+                    };
                     if matched_pattern
                         || classified
                         || (kind.is_symlink() && self.covers_target(&path))
@@ -248,12 +286,20 @@ impl SafePathMatcher {
 /// What a directory scan established about configured patterns or an extra classifier.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DirectoryScan {
+    /// A filtered search could not establish the type or name of every entry.
+    Unreadable,
     /// This path, at or beneath the directory, is covered by a pattern or classifier.
     Protected(PathBuf),
     /// Every entry was inspected and none is covered by a pattern or classifier.
     Clear,
     /// The directory holds more entries than the budget allows inspecting.
     Unverified { max_entries: usize },
+}
+
+fn has_suffix(name: &std::ffi::OsStr, suffix: &str) -> bool {
+    let bytes = name.as_encoded_bytes();
+    bytes.len() >= suffix.len()
+        && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 impl CompiledPattern {

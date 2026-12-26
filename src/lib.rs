@@ -691,15 +691,29 @@ fn evaluate_commands(
         for path in &candidates {
             let mut evaluation_input =
                 EvaluationInput::new(hook_input.tool, path.clone(), command.exposure);
+            evaluation_input.search_suffix = command.search_suffix.clone();
 
             if let Some(invocation) = spine_invocation.clone() {
                 evaluation_input = evaluation_input.with_spine_invocation(invocation);
             }
 
-            let (decision, egress) = classify_egress(
+            let (mut decision, egress) = classify_egress(
                 command,
                 evaluate_access_with(&evaluation_input, &command_config, registry, &matchers),
             );
+            if decision.action == DecisionAction::Deny
+                && command.search_suffix.is_none()
+                && (hook_input.tool == ToolKind::Grep && hook_input.raw_args.contains("\"glob\"")
+                    || command.argv.first().is_some_and(|name| name == "rg")
+                        && command.argv.iter().any(|word| {
+                            matches!(word.as_str(), "-g" | "--glob" | "--iglob")
+                                || word.starts_with("--glob=")
+                        }))
+                && path.is_dir()
+                && let Some(reason) = decision.reason.as_mut()
+            {
+                reason.push_str(" (filter not verified. Use a single positive extension glob or a narrower directory)");
+            }
             outcomes.push(CandidateOutcome {
                 path: path.clone(),
                 decision,
