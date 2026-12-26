@@ -1004,6 +1004,13 @@ fn strip_redirection_words(args: &[String]) -> Vec<&str> {
 /// `>`, `>>`, `2>`, `&>`, `<<<`, `>|`, `2>&1`, `2>/dev/null`, `>out`...: a word
 /// that starts with an optional file descriptor and a redirection operator.
 fn is_redirection_word(word: &str) -> bool {
+    // Most words start with none of these: this runs for every one of them.
+    if !matches!(
+        word.as_bytes().first(),
+        Some(b'&' | b'<' | b'>' | b'0'..=b'9')
+    ) {
+        return false;
+    }
     let operator = match word.strip_prefix('&') {
         Some(rest) => rest,
         None => word.trim_start_matches(|ch: char| ch.is_ascii_digit()),
@@ -1839,7 +1846,10 @@ fn opened_for_reading(args: &[String], standard_input: bool) -> Vec<String> {
     let mut args = args.iter();
 
     while let Some(arg) = args.next() {
-        // Most arguments start with neither `<` nor a digit.
+        // Most arguments start with neither: this runs for every one of them.
+        if !matches!(arg.as_bytes().first(), Some(b'<' | b'0'..=b'9')) {
+            continue;
+        }
         let operator = arg.trim_start_matches(|ch: char| ch.is_ascii_digit());
         let Some(rest) = operator.strip_prefix('<') else {
             continue;

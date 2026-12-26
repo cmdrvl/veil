@@ -396,7 +396,6 @@ impl Vars {
         let mut words = Vec::with_capacity(raw.len());
 
         for &written in raw {
-            let written = &*without_unset_guard(written);
             if self.is_unresolved_on_its_own(written) {
                 // `$name` that nothing sets, or a lone `$( )` result: the word
                 // reads as itself and cannot be resolved, which is all the
@@ -413,11 +412,12 @@ impl Vars {
                     text: written.to_owned(),
                     unresolved: None,
                     operator: Redirection::written(written),
-                    pattern: written.contains(PATTERN_CHARS),
+                    pattern: has_pattern(written),
                 });
             } else if !written.contains('{') {
                 self.push_alternative(written, written, env, &mut words)?;
             } else {
+                let written = &*without_unset_guard(written);
                 match brace_expand_bounded(written, self.budget.as_deref()) {
                     Some(alternatives) => {
                         for alternative in &alternatives {
@@ -801,7 +801,7 @@ impl Vars {
                         end += 1;
                     }
                     out.push_str(&raw[i..end]);
-                    pattern |= quote == Quote::None && raw[i..end].contains(PATTERN_CHARS);
+                    pattern |= quote == Quote::None && has_pattern(&raw[i..end]);
                     i = end;
                 }
             }
@@ -897,7 +897,6 @@ struct Processed {
 /// `"${name[@]}"` for `${name[@]+"${name[@]}"}`, which scripts write so that an
 /// empty array is not an unset variable. Any other word is returned as it is.
 fn without_unset_guard(word: &str) -> Cow<'_, str> {
-    // Most words have no `$` at all: ask for the cheap things first.
     let guarded = word
         .trim_matches('"')
         .strip_prefix("${")
@@ -936,6 +935,22 @@ fn needs_expansion(word: &str) -> bool {
     }
     false
 }
+
+/// Whether `text` has one of [`PATTERN_CHARS`]. A loop for the same reason.
+fn has_pattern(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if PATTERNS[bytes[i] as usize] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// [`PATTERN_CHARS`].
+static PATTERNS: [bool; 256] = byte_table(b"*?[");
 
 /// Bytes that make a word need expansion or unquoting.
 static EXPANDS: [bool; 256] = byte_table(b"{$'\"\\\x01");
@@ -1098,7 +1113,7 @@ pub(super) fn plain_words(text: &str) -> Option<Vec<Word>> {
                     text: text[begin..i].to_owned(),
                     unresolved: None,
                     operator: Redirection::written(&text[begin..i]),
-                    pattern: text[begin..i].contains(PATTERN_CHARS),
+                    pattern: has_pattern(&text[begin..i]),
                 });
                 start = None;
             }
@@ -1112,7 +1127,7 @@ pub(super) fn plain_words(text: &str) -> Option<Vec<Word>> {
             text: text[begin..].to_owned(),
             unresolved: None,
             operator: Redirection::written(&text[begin..]),
-            pattern: text[begin..].contains(PATTERN_CHARS),
+            pattern: has_pattern(&text[begin..]),
         });
     }
 
