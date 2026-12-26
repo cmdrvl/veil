@@ -111,6 +111,102 @@ fn read(path: &str) -> (&'static str, Value) {
 }
 
 #[test]
+fn snapshot_models_require_an_exempt_dbt_tree_and_source_evidence() {
+    let repo = Repo::new();
+    let root = repo.root.join("dbt-project");
+    let models = root.join("models/staging");
+    fs::create_dir_all(&models).unwrap();
+    fs::create_dir_all(root.join("macros")).unwrap();
+    fs::write(root.join("dbt_project.yml"), "name: example\n").unwrap();
+    let model = "WITH src AS (SELECT * FROM {{ ref('events') }}) SELECT * FROM src\n";
+    let path = "dbt-project/models/staging/events__snapshot.sql";
+    fs::write(repo.root.join(path), model).unwrap();
+    fs::write(models.join("loans__snapshot.sql"), model).unwrap();
+    let calls = [
+        read(path),
+        read("dbt-project/models/staging/loans__snapshot.sql"),
+        bash(&format!("git diff -- {path}")),
+        bash("rg watermark dbt-project/models"),
+        bash(
+            "cd dbt-project && grep -rnE 'store-failures|store_failures: *true' models macros dbt_project.yml",
+        ),
+    ];
+    let wrong = repo.wrong(true, &calls);
+    assert!(wrong.is_empty(), "{wrong:?}");
+    user::write_config(
+        &repo.root,
+        &format!("{PROTECTED}exempt = [\"dbt-project/**\"]\n"),
+    );
+    let wrong = repo.wrong(false, &calls);
+    assert!(wrong.is_empty(), "{wrong:?}");
+    let result = repo.veil(&["explain", path, "--json"], "");
+    let doc: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(doc["decision"]["action"], "allow");
+    assert!(doc["match"]["pack"].is_null());
+    for file in [
+        "customer_snapshot.sql",
+        "backup__snapshot.sql",
+        "data.db",
+        "old.sql.gz",
+        ".env",
+    ] {
+        fs::write(models.join(file), model).unwrap();
+        assert!(
+            repo.denial(
+                "Read",
+                &read(&format!("dbt-project/models/staging/{file}")).1
+            )
+            .is_some(),
+            "{file}"
+        );
+    }
+    fs::write(
+        models.join("dumped__snapshot.sql"),
+        format!("{model}INSERT INTO t VALUES (1);"),
+    )
+    .unwrap();
+    fs::write(
+        models.join("plain__snapshot.sql"),
+        "SELECT * FROM customers",
+    )
+    .unwrap();
+    fs::write(
+        models.join("comment__snapshot.sql"),
+        "SELECT * FROM customers -- FROM {{ ref('x') }}",
+    )
+    .unwrap();
+    fs::hard_link(repo.root.join(path), models.join("alias__snapshot.sql")).unwrap();
+    symlink(
+        repo.root.join("data/clients.csv"),
+        models.join("linked__snapshot.sql"),
+    )
+    .unwrap();
+    let wrong = repo.wrong(
+        true,
+        &[
+            read("dbt-project/models/staging/dumped__snapshot.sql"),
+            read("dbt-project/models/staging/plain__snapshot.sql"),
+            read("dbt-project/models/staging/comment__snapshot.sql"),
+            read("dbt-project/models/staging/alias__snapshot.sql"),
+            read("dbt-project/models/staging/linked__snapshot.sql"),
+            bash("rg watermark dbt-project/models"),
+        ],
+    );
+    assert!(wrong.is_empty(), "{wrong:?}");
+    user::write_config(
+        &repo.root,
+        "[sensitivity]\nprotected = [\"dbt-project/models/**\"]\nexempt = [\"dbt-project/**\"]\n",
+    );
+    assert!(
+        repo.denial(
+            "Read",
+            &read("dbt-project/models/staging/loans__snapshot.sql").1
+        )
+        .is_some()
+    );
+}
+
+#[test]
 fn an_exempt_folder_is_worked_on_like_any_other() {
     let repo = Repo::new();
     let calls = [

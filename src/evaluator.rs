@@ -101,7 +101,7 @@ impl EvaluationInput {
 /// that names many paths must not rebuild them per path.
 #[derive(Clone, Debug)]
 pub struct PolicyMatchers {
-    protected: SafePathMatcher,
+    pub(crate) protected: SafePathMatcher,
     allowlist: SafePathMatcher,
     /// veil's own derived registry and key (bd-3qw); `None` without a home.
     state: Option<VeilState>,
@@ -167,7 +167,13 @@ pub fn evaluate_access_with(
         config,
         matchers,
         registry,
-        |directory_sensitive| Ok(registry.classify(&effective.path, directory_sensitive)),
+        |directory_sensitive| {
+            Ok(registry.classify_with_policy(
+                &effective.path,
+                &matchers.protected,
+                directory_sensitive,
+            ))
+        },
     )
 }
 
@@ -531,7 +537,9 @@ fn directory_scope_with(
     }
 
     let scan = matcher.scan_directory_with(&input.path, max_entries, |path| {
-        registry.classify(path, matcher.is_safe(path)).is_some()
+        registry
+            .classify_with_policy(path, matcher, matcher.is_safe(path))
+            .is_some()
     });
 
     // A copy, an archive, an image build or an upload shows the agent nothing. A

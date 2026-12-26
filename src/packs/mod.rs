@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use crate::allowlist::SafePathMatcher;
 use crate::types::{SensitivityResult, SensitivitySeverity};
 
 pub const BUILTIN_PACK_NAMES: &[&str] = &[
@@ -32,6 +35,7 @@ pub struct ClassificationRequest<'a> {
     /// The path split and lowercased once, for every pack to read: building it
     /// per pack cost more than the matching did (bd-29r).
     view: PathView,
+    dbt_model: bool,
 }
 
 impl<'a> ClassificationRequest<'a> {
@@ -40,6 +44,7 @@ impl<'a> ClassificationRequest<'a> {
             path,
             directory_sensitive,
             view: PathView::new(path),
+            dbt_model: false,
         }
     }
 
@@ -131,6 +136,24 @@ impl PackRegistry {
                 }
                 Some(current) => Some(current),
             })
+    }
+
+    pub fn classify_with_policy(
+        &self,
+        path: &Path,
+        protected: &SafePathMatcher,
+        directory_sensitive: bool,
+    ) -> Option<SensitivityResult> {
+        let mut request = ClassificationRequest::new(path, directory_sensitive);
+        if request
+            .view
+            .basename()
+            .is_some_and(|name| name.ends_with("__snapshot.sql"))
+            && protected.exempt_without_protection(path)
+        {
+            request.dbt_model = is_dbt_snapshot_model(path);
+        }
+        self.classify_request(&request)
     }
 
     pub fn pack_names(&self) -> Vec<&str> {
@@ -258,7 +281,7 @@ impl SensitivityPack for DatabasePack {
         let path = request.view();
         let basename = path.basename()?;
 
-        if is_database_file(basename) {
+        if is_database_file(basename) && !request.dbt_model {
             return Some(PackMatch {
                 severity: SensitivitySeverity::High,
                 confidence: DATABASE_CONFIDENCE,
@@ -456,6 +479,67 @@ fn is_sensitive_env_file(basename: &str) -> bool {
     };
 
     !suffix.is_empty() && !matches!(suffix, "example" | "sample" | "template")
+}
+
+// The snapshot suffix alone is weak evidence. Require a bounded, regular dbt
+// model with a ref in its FROM clause. Unknown or mixed SQL stays protected.
+fn is_dbt_snapshot_model(path: &Path) -> bool {
+    const LIMIT: u64 = 64 * 1024;
+    let Some(project) = path
+        .ancestors()
+        .find(|dir| dir.ends_with("dbt-project/models"))
+        .and_then(Path::parent)
+    else {
+        return false;
+    };
+    if !project.join("dbt_project.yml").is_file()
+        || !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.ends_with("__snapshot.sql")
+                    && !name.contains("backup")
+                    && !name.contains("dump")
+            })
+        || !std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() <= LIMIT)
+    {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut sql = String::new();
+    if file.take(LIMIT + 1).read_to_string(&mut sql).is_err() || sql.len() as u64 > LIMIT {
+        return false;
+    }
+    let sql = sql.to_ascii_lowercase();
+    if sql.contains("--") || sql.contains("/*") || sql.trim_end_matches(';').contains(';') {
+        return false;
+    }
+    let mut words = sql.split_whitespace();
+    if !matches!(words.next(), Some("with" | "select")) {
+        return false;
+    }
+    let compact = sql.split_whitespace().collect::<String>();
+    compact.contains("from{{ref(")
+        && !sql
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| {
+                matches!(
+                    word,
+                    "insert"
+                        | "values"
+                        | "copy"
+                        | "create"
+                        | "drop"
+                        | "alter"
+                        | "truncate"
+                        | "update"
+                        | "delete"
+                        | "merge"
+                )
+            })
 }
 
 fn is_database_file(basename: &str) -> bool {
@@ -855,6 +939,28 @@ mod tests {
                     .as_ref()
                     .map(|result| result.pack.as_str()),
                 Some("core.credentials"),
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_suffix_alone_cannot_override_the_database_pack() {
+        let registry = PackRegistry::with_built_ins();
+        let matcher = SafePathMatcher::default().except(
+            SafePathMatcher::from_patterns(["dbt-project/**"]),
+            SafePathMatcher::default(),
+        );
+        for path in [
+            "dbt-project/models/missing__snapshot.sql",
+            "dbt-project/exports/customer_snapshot.sql",
+            "dbt-project/models/backup.sql.gz",
+        ] {
+            assert_eq!(
+                registry
+                    .classify_with_policy(Path::new(path), &matcher, false)
+                    .unwrap()
+                    .pack,
+                "data.database"
             );
         }
     }

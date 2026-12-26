@@ -1928,9 +1928,8 @@ fn inspect_path(
         first_matching_pattern(&config.allowlist.safe_patterns, &normalized_path)
             .map(str::to_owned);
     // the pattern that protects it, so none where `exempt` takes it back out
-    let protected_pattern = config
-        .sensitivity
-        .matcher()
+    let protected = config.sensitivity.matcher();
+    let protected_pattern = protected
         .is_safe(&normalized_path)
         .then(|| first_matching_pattern(&config.sensitivity.protected, &normalized_path))
         .flatten()
@@ -1940,9 +1939,9 @@ fn inspect_path(
         .then(|| first_matching_pattern(&config.sensitivity.exempt, &normalized_path))
         .flatten()
         .map(str::to_owned);
-    let directory_sensitive = protected_pattern.is_some();
     let registry = PackRegistry::with_built_ins();
-    let sensitivity = registry.classify(&normalized_path, directory_sensitive);
+    let sensitivity =
+        registry.classify_with_policy(&normalized_path, &protected, protected_pattern.is_some());
     let decision = evaluate_access(
         &EvaluationInput::new(
             ToolKind::Read,

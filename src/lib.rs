@@ -1069,7 +1069,7 @@ fn sensitivity_pack(
     path: &Path,
 ) -> Option<String> {
     registry
-        .classify(path, matchers.is_protected(path))
+        .classify_with_policy(path, &matchers.protected, matchers.is_protected(path))
         .map(|result| result.pack)
 }
 

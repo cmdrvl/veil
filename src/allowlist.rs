@@ -113,6 +113,19 @@ impl SafePathMatcher {
         self.is_safe(directory.join(DIRECTORY_PROBE))
     }
 
+    /// An operator-selected tree with no positive protection rule for this
+    /// file. The ordinary exemption may also subtract a protected pattern,
+    /// but that is insufficient evidence for classifying a database artifact.
+    pub(crate) fn exempt_without_protection(&self, path: &Path) -> bool {
+        let Some(exemption) = &self.exemption else {
+            return false;
+        };
+        let normalized = NormalizedPath::from_path(path);
+        normalized.quotes() == 0
+            && !self.index.matches(&normalized, true)
+            && exemption.paths.matches(&normalized, true)
+    }
+
     /// `is_safe` by trying every pattern in turn: the definition the index must
     /// agree with.
     #[cfg(test)]
@@ -828,6 +841,9 @@ mod tests {
         };
         let matcher = except(&["shop/dbt/**"]);
 
+        assert!(matcher.exempt_without_protection(&root.join("shop/dbt/model.sql")));
+        assert!(!matcher.exempt_without_protection(&root.join("shop/dbt/data/seed.csv")));
+        assert!(!matcher.exempt_without_protection(&root.join("shop/other/model.sql")));
         assert!(!matcher.is_safe(root.join("shop/dbt/data/seed.csv")));
         assert!(!matcher.covers_directory(&root.join("shop/dbt/data")));
         assert!(matcher.is_safe(root.join("shop/dbt/.keep/key")));

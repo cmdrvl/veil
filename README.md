@@ -1407,6 +1407,14 @@ outranks what a project file protects. `veil explain PATH` names the exemption
 that applies. The profiles `veil sandbox` writes and the outbound corpus do not
 use exemptions.
 
+Within an operator-exempt `dbt-project/models` tree, the database pack checks
+whether a `__snapshot.sql` file looks like dbt source. It requires a project
+file, a regular file with one link, at most 64 KiB of UTF-8 SQL, and a query
+with a dbt `ref` in its FROM clause. Explicitly protected paths, backup names,
+comments, multiple statements and common dump statements retain the database
+classification. This check recognizes a narrow source convention and cannot
+prove that a query contains no sensitive literals.
+
 #### What a project config may change
 
 A `.veil.toml` arrives with a repository, and an agent working there is the one
