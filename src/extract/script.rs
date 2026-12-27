@@ -1546,25 +1546,40 @@ fn s3_download_sources(tokens: &[Tok]) -> HashSet<&str> {
             }
             _ => continue,
         };
-        let [
-            Str(aws),
-            Punct(b','),
-            Str(s3),
-            Punct(b','),
-            Str(cp),
-            Punct(b','),
-            Ident(source),
-            Punct(b','),
-            target,
-            Punct(end),
-            ..,
-        ] = args
-        else {
+        let [Str(aws), Punct(b','), rest @ ..] = args else {
             continue;
         };
-        if aws != "aws" || s3 != "s3" || cp != "cp" || *end != close {
+        if aws != "aws" {
             continue;
         }
+        // Preserve positions in the original argv. A computed expression,
+        // keyword argument or unpacked sequence leaves its role ambiguous.
+        let mut words = Vec::new();
+        let mut rest = rest;
+        while let [word @ (Str(_) | Ident(_)), Punct(separator), tail @ ..] = rest {
+            words.push(word);
+            if *separator == close {
+                break;
+            }
+            if *separator != b',' {
+                break;
+            }
+            rest = tail;
+        }
+        if !matches!(rest.get(1), Some(Punct(end)) if *end == close) {
+            continue;
+        }
+        let literals = words.iter().map(|word| match word {
+            Str(value) => Some(value.as_str()),
+            _ => None,
+        });
+        let Some((source, target)) = egress::aws_download_operands(literals) else {
+            continue;
+        };
+        let Ident(source) = words[source] else {
+            continue;
+        };
+        let target = words[target];
         let local = match target {
             Str(path) => egress::local_download_target(path),
             Ident(name) => name != source && !non_files.contains(name.as_str()),

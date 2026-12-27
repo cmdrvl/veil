@@ -353,6 +353,55 @@ fn an_inert_s3_assignment_is_not_a_local_path() {
 }
 
 #[test]
+fn a_seed_download_through_a_local_wrapper_preserves_operand_roles() {
+    let repo = repo("seed-wrapper");
+    user::write_config(
+        &repo.root,
+        "[sensitivity]\nprotected = [\"exports/**\", \"*.csv\"]\n",
+    );
+    let script = r#"import os
+import subprocess
+import tempfile
+
+REPO = os.getcwd()
+
+def run(*args):
+    return subprocess.run(args, cwd=REPO, capture_output=True, text=True, check=True)
+
+def sync(version, name):
+    path = os.path.join(tempfile.mkdtemp(), name)
+    key = "s3://some-bucket/canon/entity/facilities/versions/v%s/exports/%s" % (version, name)
+    run("aws", "--profile", "example", "s3", "cp", "--only-show-errors", key, path)
+"#;
+    for body in [
+        script.to_owned(),
+        script.replace("\"--profile\", \"example\", ", ""),
+        script.replace("\"--only-show-errors\", ", ""),
+        script.replace("\"--profile\", \"example\"", "\"--profile=example\""),
+    ] {
+        repo.write("sync.py", &body);
+        assert_allowed(&repo, "python3 -I sync.py");
+    }
+    for body in [
+        format!("{script}    open(key).read()"),
+        format!("{script}    open('exports/x.csv').read()"),
+        format!("{script}    open('exports/' + 'x.csv').read()"),
+        script.replace("key, path)", "key, '-')"),
+        script.replace("key, path)", "key, 'file:///exports/x.csv')"),
+        script.replace("key, path)", "key, 's3://other/object')"),
+        script.replace("key, path)", "'exports/x.csv', key)"),
+        script.replace("\"example\"", "\"file://exports/profile.csv\""),
+        script.replace("\"--only-show-errors\"", "\"--unknown\""),
+        script.replace("\"--profile\", \"example\"", "\"--profile\", profile"),
+        script.replace("\"--profile\", \"example\"", "\"--profile\", key"),
+        script.replace("\"cp\"", "\"sync\""),
+    ] {
+        repo.write("sync.py", &body);
+        assert!(call(&repo, "python3 -I sync.py").denied(), "{body}");
+    }
+}
+
+#[test]
 fn a_formatted_s3_source_can_feed_a_download_without_hiding_local_reads() {
     let repo = repo("s3-download");
     user::write_config(

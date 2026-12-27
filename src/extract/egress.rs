@@ -511,17 +511,31 @@ pub(super) fn aws_inventory_operand(args: &[String]) -> Option<usize> {
 /// Only a single-object download to a local file. An option that can read a
 /// file, an unknown option or a stream destination keeps ordinary path checks.
 pub(super) fn aws_download_source(args: &[String]) -> Option<usize> {
-    let mut words = args.iter().enumerate();
+    let (source, target) = aws_download_operands(args.iter().map(|word| Some(word.as_str())))?;
+    (s3_object_uri(&args[source]) && local_download_target(&args[target])).then_some(source)
+}
+
+/// Return the positions of the source and destination in a recognized copy.
+/// A Python binding can stand for an operand, but cannot establish a flag,
+/// option value or operation. The caller checks the two operands separately.
+pub(super) fn aws_download_operands<'a>(
+    args: impl Iterator<Item = Option<&'a str>>,
+) -> Option<(usize, usize)> {
+    let mut words = args.enumerate();
     let mut operands = Vec::new();
     while let Some((index, word)) = words.next() {
+        let Some(word) = word else {
+            operands.push((index, None));
+            continue;
+        };
         if word.is_empty() || word.contains(MAY_BE_REWRITTEN) || word.contains(['<', '>']) {
             return None;
         }
-        match word.as_str() {
+        match word {
             "--no-progress" | "--quiet" | "--only-show-errors" | "--no-cli-pager" | "--dryrun" => {}
             "--profile" | "--region" => {
                 let (_, value) = words.next()?;
-                if !plain_aws_option(value) {
+                if !plain_aws_option(value?) {
                     return None;
                 }
             }
@@ -531,13 +545,13 @@ pub(super) fn aws_download_source(args: &[String]) -> Option<usize> {
                 }
             }
             option if option.starts_with('-') => return None,
-            _ => operands.push((index, word.as_str())),
+            _ => operands.push((index, Some(word))),
         }
     }
-    let [(_, "s3"), (_, "cp"), (index, uri), (_, target)] = operands.as_slice() else {
+    let [(_, Some("s3")), (_, Some("cp")), (source, _), (target, _)] = operands.as_slice() else {
         return None;
     };
-    (s3_object_uri(uri) && local_download_target(target)).then_some(*index)
+    Some((*source, *target))
 }
 
 pub(super) fn s3_object_uri(uri: &str) -> bool {

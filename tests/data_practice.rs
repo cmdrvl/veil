@@ -114,7 +114,20 @@ fn fixture(root: &Path) {
     );
     write(
         &ddp.join("scripts/seed_sync.py"),
-        "def sync(version, name, local_tmp_path):\n    key = \"s3://bucket/registry/versions/v%s/exports/%s\" % (version, name)\n    run(\"aws\", \"s3\", \"cp\", key, local_tmp_path)\n",
+        r#"import os
+import subprocess
+import tempfile
+
+REPO = os.getcwd()
+
+def run(*args):
+    return subprocess.run(args, cwd=REPO, capture_output=True, text=True, check=True)
+
+def sync(version, name):
+    path = os.path.join(tempfile.mkdtemp(), name)
+    key = "s3://some-bucket/canon/entity/facilities/versions/v%s/exports/%s" % (version, name)
+    run("aws", "--profile", "example", "s3", "cp", "--only-show-errors", key, path)
+"#,
     );
     write(
         &ddp.join("scripts/local.py"),

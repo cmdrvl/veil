@@ -852,7 +852,9 @@ What is judged depends on the language:
   skips the local path scan for that literal. Veil also recognizes a plain
   S3 template formatted with `%s` and used only as the source of
   `run("aws", "s3", "cp", key, destination)` or the equivalent
-  `subprocess.run` list. This is a syntactic classification of the source,
+  `subprocess.run` list. The same AWS option parser handles both shell and
+  Python arguments, including a literal `--profile` and `--only-show-errors`.
+  This is a syntactic classification of the source,
   not proof of the wrapper's behavior or the runtime destination. Other uses
   of that binding, including file reads, keep the ordinary checks.
   For an SSM shell command, veil also recognizes a single absolute directory
