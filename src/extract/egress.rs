@@ -558,6 +558,19 @@ pub(super) fn is_fetched_address(program: &str, before: &[&str], word: &str) -> 
         return false;
     }
 
+    if program == "curl" && !before.contains(&"--") {
+        let format = match before {
+            [.., "-w" | "--write-out", value] => Some(*value),
+            [.., option] => option
+                .strip_prefix("--write-out=")
+                .or_else(|| option.strip_prefix("-w")),
+            [] => None,
+        };
+        if format.is_some_and(curl_write_out_format) {
+            return true;
+        }
+    }
+
     before.last().is_none_or(|&previous| {
         if let Some(letters) = previous.strip_prefix('-') {
             // `-sSL`; wget's `-qO-` writes to standard output
@@ -573,6 +586,29 @@ pub(super) fn is_fetched_address(program: &str, before: &[&str], word: &str) -> 
             !previous.contains(MAY_BE_REWRITTEN)
         }
     })
+}
+
+/// Curl's %{name} is a format field, not a shell brace list. Recognize only
+/// fields and whitespace here. In particular @file is a local read (bd-pwgi).
+fn curl_write_out_format(value: &str) -> bool {
+    let mut rest = value.trim_ascii();
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let Some((field, tail)) = rest.strip_prefix("%{").and_then(|s| s.split_once('}')) else {
+            return false;
+        };
+        if field.is_empty()
+            || !field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return false;
+        }
+        rest = tail.trim_ascii_start();
+    }
+    true
 }
 
 /// Whether the whole of `word` is one plain `http` or `https` address that names
@@ -785,6 +821,11 @@ fn curl_operands(args: &[String]) -> Vec<String> {
     while index < args.len() {
         if let Some((value, taken)) = option_value(args, index, &["-F"], &["--form"]) {
             paths.extend(form_files(value));
+            index += taken;
+        } else if let Some((value, taken)) = option_value(args, index, &["-w"], &["--write-out"]) {
+            if let Some(file) = value.strip_prefix('@') {
+                paths.push(file.to_owned());
+            }
             index += taken;
         } else if let Some((value, taken)) = option_value(args, index, &[], &["--data-urlencode"]) {
             paths.extend(urlencoded_file(value));

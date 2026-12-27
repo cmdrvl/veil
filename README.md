@@ -713,6 +713,10 @@ including `file://` and `fileb://` options. Unknown options, shell expansions
 veil cannot resolve, and commands that fetch object bodies retain the
 ordinary path checks.
 
+For a bare `curl`, a plain HTTP or HTTPS address can follow a write-out
+format such as `-w '%{http_code} %{size_download}'`. Veil checks the format
+file in `-w @file`, upload operands and local URLs separately.
+
 veil also finds the file when the command hides it inside a longer word: curl's
 `-F name=@file;type=text/csv`, `--data-urlencode name@file`,
 `--cert file:password`, `gh release upload tag file#label`, and the `put`,
@@ -835,6 +839,9 @@ What is judged depends on the language:
   once), and the same for the Node `path.join`, Ruby `File.join` and R
   `file.path` forms.
 - Python module docstrings containing prose are skipped in the path-word scan.
+  A plain, unused assignment such as `KEY = "s3://bucket/exports/%s"` also
+  skips the local path scan for that literal. A reference to the binding
+  keeps the ordinary checks, including when it is passed to a file reader.
   For an SSM shell command, veil also recognizes a single absolute directory
   default passed through an argparse remote option to a keyword argument and
   quoted with `shlex.quote`. Additional uses of the constant or field keep the

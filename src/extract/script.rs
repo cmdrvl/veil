@@ -1334,6 +1334,7 @@ fn words(kind: InterpreterKind, text: &str) -> Vec<Word> {
     let mut excluded = Vec::new();
     if !spans.is_empty() {
         let remote = remote_directory_default(&tokens);
+        let s3 = unused_s3_assignments(text, &tokens, &spans);
         for (index, span) in spans {
             let Tok::Str(value) = &tokens[index] else {
                 continue;
@@ -1352,7 +1353,7 @@ fn words(kind: InterpreterKind, text: &str) -> Vec<Word> {
                     .lines()
                     .next()
                     .is_none_or(|line| line.trim().is_empty());
-            if docstring || remote == Some(index) {
+            if docstring || remote == Some(index) || s3.contains(&index) {
                 excluded.push(span);
                 tokens[index] = Tok::Punct(b';');
             }
@@ -1469,6 +1470,98 @@ fn is_dotfile(word: &str) -> bool {
 }
 
 // ---- reading the syntax just far enough to build paths ------------------------
+
+// An unused, plain Python assignment can mention an S3 object without naming
+// a local file. Exclude just its literal from both scans. A binding used later
+// may be a file operand, even when the string looks like a URL (bd-0evh).
+fn unused_s3_assignments(
+    text: &str,
+    tokens: &[Tok],
+    spans: &[(usize, std::ops::Range<usize>)],
+) -> HashSet<usize> {
+    let mut ignored = HashSet::new();
+    if !spans
+        .iter()
+        .any(|(index, _)| matches!(&tokens[*index], Tok::Str(value) if value.starts_with("s3://")))
+    {
+        return ignored;
+    }
+    // Count names once, including references in f-strings and getattr.
+    let mut uses = HashMap::new();
+    let mut depth = 0usize;
+    let mut top_level = HashSet::new();
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            Tok::Ident(name) => *uses.entry(name.as_str()).or_insert(0usize) += 1,
+            Tok::Str(content) => {
+                if depth == 0 && content.starts_with("s3://") {
+                    top_level.insert(index);
+                }
+                for name in content.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    *uses.entry(name).or_default() += 1;
+                }
+            }
+            Tok::Punct(b'(' | b'[' | b'{') => depth += 1,
+            Tok::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+            Tok::Punct(_) => {}
+        }
+    }
+    for (index, span) in spans {
+        if top_level.contains(index) && unused_s3_literal(text, tokens, *index, span, &uses) {
+            ignored.insert(*index);
+        }
+    }
+    ignored
+}
+
+fn unused_s3_literal(
+    text: &str,
+    tokens: &[Tok],
+    index: usize,
+    span: &std::ops::Range<usize>,
+    uses: &HashMap<&str, usize>,
+) -> bool {
+    if index < 2 {
+        return false;
+    }
+    let [Tok::Ident(name), Tok::Punct(b'='), Tok::Str(value)] = &tokens[index - 2..=index] else {
+        return false;
+    };
+    let Some((bucket, key)) = value.strip_prefix("s3://").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    if bucket.is_empty()
+        || !bucket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        || key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-%".contains(&b))
+        || key.split('/').any(|part| part == "..")
+    {
+        return false;
+    }
+    let literal = &text[span.clone()];
+    let prefix = text[..span.start].rsplit('\n').next().unwrap_or_default();
+    uses.get(name.as_str()) == Some(&1)
+        && matches!(literal.as_bytes().first(), Some(b'\'' | b'"'))
+        && literal.get(1..literal.len() - 1) == Some(value)
+        && prefix
+            .strip_prefix(name)
+            .is_some_and(|tail| tail.trim() == "=")
+        && text[span.end..]
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        && !text[..span.start]
+            .lines()
+            .rev()
+            .nth(1)
+            .is_some_and(|line| line.ends_with('\\'))
+}
 
 // Recognize a single remote directory default in an SSM script. Keep this
 // narrow: an option name alone says nothing about how the program uses it.

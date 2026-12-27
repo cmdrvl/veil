@@ -105,6 +105,14 @@ fn fixture(root: &Path) {
         "print(open('data/example.csv').read())",
     );
     write(
+        &ddp.join("scripts/key.py"),
+        "KEY = \"s3://some-bucket/registry/exports/%s\"\n",
+    );
+    write(
+        &ddp.join("scripts/key_read.py"),
+        "KEY = \"s3://some-bucket/registry/exports/%s\"\nopen(KEY).read()\n",
+    );
+    write(
         &ddp.join("scripts/local.py"),
         &format!("{DEPLOY}\nopen(DESTINATION).read()"),
     );
@@ -412,6 +420,25 @@ fn run(root: &Path, hook: &Hook, local: bool) {
         true,
     );
     if !local {
+        hook.bash(&ddp, "s3-literal", "python3 -I scripts/key.py", false);
+        hook.bash(
+            &ddp,
+            "s3-local-read",
+            "python3 -I scripts/key_read.py",
+            true,
+        );
+        hook.bash(
+            &ddp,
+            "curl-status",
+            "for slug in one two; do curl -sS -o /dev/null -w '%{http_code} %{size_download}' \"https://example.com/series/${slug}.csv\"; done",
+            false,
+        );
+        hook.bash(
+            &ddp,
+            "curl-format-file",
+            "curl -o /dev/null -w @data/example.csv https://example.com/series.csv",
+            true,
+        );
         hook.bash(&ddp, "reader", "python3 scripts/reader.py", true);
         hook.bash(&ddp, "local-deploy-read", "python3 scripts/local.py", true);
     }
