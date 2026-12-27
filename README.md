@@ -637,6 +637,10 @@ and the grep family keep their own parsing, so a grep pattern with a slash is
 not a path. `/dev` and `/proc` are ignored, except the file-descriptor paths
 that stay blocked.
 
+For a plain `br comments add ID`, Veil treats a single message argument,
+including `-m`, `--message` and `--content`, as text. It still checks
+`-f` and `--file`, database operands, redirections and other commands.
+
 A short list of commands only print names, counts, sizes or types, or create,
 remove or re-permission what they name, and are allowed with an audit record:
 `ls`, `wc`, `stat`, `du`, `file`, `test`, `find` (its `-exec` command is judged
@@ -712,6 +716,11 @@ For a bare `aws` invocation with known arguments, veil treats the S3 URI of
 including `file://` and `fileb://` options. Unknown options, shell expansions
 veil cannot resolve, and commands that fetch object bodies retain the
 ordinary path checks.
+
+For `aws s3 cp s3://bucket/exports/report.csv /tmp/report.csv`, Veil
+recognizes the remote source and the local destination. A stream destination
+(`-`), uploads, syncs and unknown options retain ordinary checks. A later
+read of the downloaded file is judged separately.
 
 For a bare `curl`, a plain HTTP or HTTPS address can follow a write-out
 format such as `-w '%{http_code} %{size_download}'`. Veil checks the format
@@ -840,8 +849,12 @@ What is judged depends on the language:
   `file.path` forms.
 - Python module docstrings containing prose are skipped in the path-word scan.
   A plain, unused assignment such as `KEY = "s3://bucket/exports/%s"` also
-  skips the local path scan for that literal. A reference to the binding
-  keeps the ordinary checks, including when it is passed to a file reader.
+  skips the local path scan for that literal. Veil also recognizes a plain
+  S3 template formatted with `%s` and used only as the source of
+  `run("aws", "s3", "cp", key, destination)` or the equivalent
+  `subprocess.run` list. This is a syntactic classification of the source,
+  not proof of the wrapper's behavior or the runtime destination. Other uses
+  of that binding, including file reads, keep the ordinary checks.
   For an SSM shell command, veil also recognizes a single absolute directory
   default passed through an argparse remote option to a keyword argument and
   quoted with `shlex.quote`. Additional uses of the constant or field keep the
@@ -1553,6 +1566,12 @@ resolves to the running Veil binary. A bare `veil` must resolve through PATH
 to that binary. If the shell finds an older installation first, use the
 hook's absolute path. These commands report the predicted read decision.
 For a financial match on a term such as `ledger`, the reason names the term.
+
+Use `veil explain --command 'python3 -I sync.py' --json` to predict the
+Bash hook decision, including script inspection. This produces
+`veil.command-decision.v1` with a `decision` object. It neither runs the
+command nor records an audit event. The positional form takes one path,
+even if that path contains spaces.
 
 A local wrapper that wants veil's decision about a path, such as an attachment
 about to be sent, can run `veil test <path> --json`, `veil explain <path> --json`

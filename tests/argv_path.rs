@@ -478,6 +478,67 @@ fn a_sentence_after_a_colon_names_a_file_only_if_it_exists() {
 }
 
 #[test]
+fn br_comment_text_is_distinct_from_its_file_operands() {
+    let repo = repo("br-message");
+    for command in [
+        format!("br comments add bd-1 -m 'The script reads \"{HOLDINGS}\".'"),
+        format!("br comments add bd-1 --message 'see \"{HOLDINGS}\"'"),
+        format!("br comments add bd-1 --content=\"{HOLDINGS}\""),
+        format!("br comments add bd-1 '{HOLDINGS}'"),
+        "br comments add bd-1 -m 'key = \"s3://bucket/data/clients/holdings.csv\" % name'"
+            .to_owned(),
+    ] {
+        assert_allowed(&repo, &command);
+    }
+    for command in [
+        format!("br comments add bd-1 -f {HOLDINGS}"),
+        format!("br comments add bd-1 --file={HOLDINGS}"),
+        format!("br comments add bd-1 --db {HOLDINGS} -m note"),
+        format!("br comments add bd-1 -m note < {HOLDINGS}"),
+        format!("br comments add bd-1 -m note; cat {HOLDINGS}"),
+        format!("br comments add bd-1 -m 'see \"{HOLDINGS}\"'; alias br=cat"),
+        format!("./br comments add bd-1 -m 'see \"{HOLDINGS}\"'"),
+        format!("br other add bd-1 -m 'see \"{HOLDINGS}\"'"),
+    ] {
+        assert_denied(&repo, &command);
+    }
+}
+
+#[test]
+fn an_s3_download_to_a_file_is_distinct_from_a_stream_or_upload() {
+    let repo = repo("s3-download");
+    fs::write(
+        repo.root.join(".veil.toml"),
+        "[sensitivity]\nprotected = [\"data/**\", \"*.csv\"]\n",
+    )
+    .unwrap();
+    let uri = "s3://bucket/data/clients/holdings.csv";
+    for command in [
+        format!("aws s3 cp {uri} out.csv"),
+        format!("aws --profile p --region=us-east-1 s3 cp {uri} /tmp/seed.csv --no-progress"),
+        format!("aws s3 cp {uri} ."),
+        format!("aws s3 cp {uri} {HOLDINGS}"),
+    ] {
+        assert_allowed(&repo, &command);
+    }
+    for command in [
+        format!("aws s3 cp {uri} -"),
+        format!("aws s3 cp {uri} /dev/stdout"),
+        format!("aws s3 cp {uri} /proc/self/fd/1"),
+        format!("aws s3 cp {uri} s3://other/key"),
+        format!("aws s3 cp {uri} out.csv --unknown"),
+        format!("aws s3 cp {uri} out.csv --profile file://{HOLDINGS}"),
+        format!("aws s3 cp {uri} out.csv; cat {HOLDINGS}"),
+        format!("aws s3 cp {HOLDINGS} s3://bucket/key"),
+        format!("aws s3 sync {uri} ."),
+        format!("aws s3 cp {uri} \"$TARGET\""),
+        format!("aws s3 cp {uri} out.csv < {HOLDINGS}"),
+    ] {
+        assert_denied(&repo, &command);
+    }
+}
+
+#[test]
 fn a_spine_tool_with_a_raw_flag_is_still_denied_when_it_names_extra_paths() {
     let repo = repo("spine-flag");
 

@@ -154,6 +154,24 @@ pub struct PathCommandArgs {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
+pub struct ExplainArgs {
+    #[arg(
+        required_unless_present = "command",
+        conflicts_with = "command",
+        help = "Path to inspect"
+    )]
+    pub path: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "BASH",
+        help = "Predict the hook decision for one Bash command without running it"
+    )]
+    pub command: Option<String>,
+    #[arg(long, help = "Emit the decision as JSON")]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct DirCommandArgs {
     #[arg(help = "Directory tree to scan with veil's read-decision pipeline")]
     pub dir: PathBuf,
@@ -242,8 +260,8 @@ pub enum OperatorCommand {
     Operator(JsonOutputArgs),
     #[command(about = "Predict whether one path would be allowed or denied")]
     Test(PathCommandArgs),
-    #[command(about = "Explain allowlist, protected-pattern, and pack matches for one path")]
-    Explain(PathCommandArgs),
+    #[command(about = "Explain a path decision or predict a Bash hook decision with --command")]
+    Explain(ExplainArgs),
     #[command(about = "Scan a directory tree and classify each file path")]
     Scan(DirCommandArgs),
     #[command(about = "Compile an opt-in macOS Seatbelt policy")]
@@ -358,8 +376,9 @@ mod tests {
     fn explain_subcommand_selects_expected_variant() {
         assert_eq!(
             parse(&["veil", "explain", "fixtures/sample.txt"]),
-            Dispatch::Operator(OperatorCommand::Explain(PathCommandArgs {
-                path: PathBuf::from("fixtures/sample.txt"),
+            Dispatch::Operator(OperatorCommand::Explain(ExplainArgs {
+                path: Some(PathBuf::from("fixtures/sample.txt")),
+                command: None,
                 json: false,
             }))
         );
@@ -792,8 +811,9 @@ mod tests {
     fn explain_subcommand_accepts_json_flag() {
         assert_eq!(
             parse(&["veil", "explain", "fixtures/sample.txt", "--json"]),
-            Dispatch::Operator(OperatorCommand::Explain(PathCommandArgs {
-                path: PathBuf::from("fixtures/sample.txt"),
+            Dispatch::Operator(OperatorCommand::Explain(ExplainArgs {
+                path: Some(PathBuf::from("fixtures/sample.txt")),
+                command: None,
                 json: true,
             }))
         );

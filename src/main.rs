@@ -67,6 +67,26 @@ fn dispatch_operator(command: cli::OperatorCommand) -> Result<u8, Box<dyn std::e
             path_decision_command(args.json, || operator::run_test(&args))
         }
         cli::OperatorCommand::Explain(args) => {
+            if args.command.is_some() {
+                let result = enforce_guard_preflight().and_then(|()| operator::run_explain(&args));
+                return match result {
+                    Ok(rendered) => {
+                        println!("{rendered}");
+                        Ok(0)
+                    }
+                    Err(error) if args.json => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "schema_version":"veil.command-decision.v1",
+                                "error":{"message":error.to_string()},
+                            })
+                        );
+                        Ok(2)
+                    }
+                    Err(error) => Err(error),
+                };
+            }
             path_decision_command(args.json, || operator::run_explain(&args))
         }
         cli::OperatorCommand::Scan(args) => {

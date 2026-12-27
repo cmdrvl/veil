@@ -113,6 +113,10 @@ fn fixture(root: &Path) {
         "KEY = \"s3://some-bucket/registry/exports/%s\"\nopen(KEY).read()\n",
     );
     write(
+        &ddp.join("scripts/seed_sync.py"),
+        "def sync(version, name, local_tmp_path):\n    key = \"s3://bucket/registry/versions/v%s/exports/%s\" % (version, name)\n    run(\"aws\", \"s3\", \"cp\", key, local_tmp_path)\n",
+    );
+    write(
         &ddp.join("scripts/local.py"),
         &format!("{DEPLOY}\nopen(DESTINATION).read()"),
     );
@@ -421,6 +425,36 @@ fn run(root: &Path, hook: &Hook, local: bool) {
     );
     if !local {
         hook.bash(&ddp, "s3-literal", "python3 -I scripts/key.py", false);
+        hook.bash(
+            &ddp,
+            "s3-seed-sync",
+            "python3 -I scripts/seed_sync.py",
+            false,
+        );
+        hook.bash(
+            &ddp,
+            "s3-download",
+            "aws s3 cp s3://bucket/exports/example.csv /tmp/seed.csv",
+            false,
+        );
+        hook.bash(
+            &ddp,
+            "s3-stream",
+            "aws s3 cp s3://bucket/exports/example.csv -",
+            true,
+        );
+        hook.bash(
+            &ddp,
+            "comment-text",
+            "br comments add bd-1 -m 'The script uses \"s3://bucket/exports/example.csv\".'",
+            false,
+        );
+        hook.bash(
+            &ddp,
+            "comment-file",
+            "br comments add bd-1 -f data/example.csv",
+            true,
+        );
         hook.bash(
             &ddp,
             "s3-local-read",

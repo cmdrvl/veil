@@ -30,8 +30,8 @@ use veil::types::{Decision, DecisionAction, SensitivityResult, ToolKind};
 
 use crate::cli::{
     AuditArgs, CapabilitiesArgs, ConfigArgs, DirCommandArgs, DoctorAction, DoctorArgs,
-    DoctorCapabilitiesArgs, JsonOutputArgs, PathCommandArgs, ReplayArgs, RobotDocsArgs,
-    SandboxArgs,
+    DoctorCapabilitiesArgs, ExplainArgs, JsonOutputArgs, PathCommandArgs, ReplayArgs,
+    RobotDocsArgs, SandboxArgs,
 };
 use crate::hooks;
 
@@ -339,9 +339,33 @@ pub fn run_test(args: &PathCommandArgs) -> Result<String, Box<dyn std::error::Er
     render_test_for_repo(&repo_root, &args.path, args.json)
 }
 
-pub fn run_explain(args: &PathCommandArgs) -> Result<String, Box<dyn std::error::Error>> {
+pub fn run_explain(args: &ExplainArgs) -> Result<String, Box<dyn std::error::Error>> {
     let repo_root = env::current_dir()?;
-    render_explain_for_repo(&repo_root, &args.path, args.json)
+    if let Some(path) = &args.path {
+        return render_explain_for_repo(&repo_root, path, args.json);
+    }
+    let command = args
+        .command
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("expected a Bash command")?;
+    let config = load_config(&repo_root)?;
+    let decision = veil::explain_bash(command, &repo_root, &config);
+    if args.json {
+        return Ok(json!({
+            "schema_version": "veil.command-decision.v1",
+            "decision": decision_json(&decision),
+        })
+        .to_string());
+    }
+    let mut output = format!(
+        "Bash hook decision: {}",
+        decision_action_name(&decision.action)
+    );
+    if let Some(reason) = decision.reason {
+        let _ = write!(output, "\nReason: {reason}");
+    }
+    Ok(output)
 }
 
 pub fn run_scan(args: &DirCommandArgs) -> Result<String, Box<dyn std::error::Error>> {

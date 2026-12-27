@@ -37,9 +37,9 @@ use std::path::{Path, PathBuf};
 use super::{
     ArgvPath, ArgvResolver, CommandExtraction, InterpreterKind, Origin, PathExposure,
     RedirectTarget, SUBSTITUTION, ScriptSource, ShellEnv, SimpleCommand, command_extraction,
-    command_name, exec, extract_interpreter_script_paths, home_directory, ignorable_system_path,
-    interpreter_kind, is_plain_name, jq, lexical_path, normalize_candidates, path_shaped, sed,
-    strip_redirection_words,
+    command_name, egress, exec, extract_interpreter_script_paths, home_directory,
+    ignorable_system_path, interpreter_kind, is_plain_name, jq, lexical_path, normalize_candidates,
+    path_shaped, sed, strip_redirection_words,
     written::{Author, Written},
 };
 
@@ -1334,7 +1334,7 @@ fn words(kind: InterpreterKind, text: &str) -> Vec<Word> {
     let mut excluded = Vec::new();
     if !spans.is_empty() {
         let remote = remote_directory_default(&tokens);
-        let s3 = unused_s3_assignments(text, &tokens, &spans);
+        let s3 = s3_literals(text, &tokens, &spans);
         for (index, span) in spans {
             let Tok::Str(value) = &tokens[index] else {
                 continue;
@@ -1471,10 +1471,9 @@ fn is_dotfile(word: &str) -> bool {
 
 // ---- reading the syntax just far enough to build paths ------------------------
 
-// An unused, plain Python assignment can mention an S3 object without naming
-// a local file. Exclude just its literal from both scans. A binding used later
-// may be a file operand, even when the string looks like a URL (bd-0evh).
-fn unused_s3_assignments(
+// Exclude only the literal from both scans. Its binding must be unused or
+// used exclusively as the source of a recognizable S3 download (bd-0evh).
+fn s3_literals(
     text: &str,
     tokens: &[Tok],
     spans: &[(usize, std::ops::Range<usize>)],
@@ -1506,20 +1505,85 @@ fn unused_s3_assignments(
             Tok::Punct(_) => {}
         }
     }
+    let downloads = s3_download_sources(tokens);
     for (index, span) in spans {
-        if top_level.contains(index) && unused_s3_literal(text, tokens, *index, span, &uses) {
+        if top_level.contains(index)
+            && remote_s3_literal(text, tokens, *index, span, &uses, &downloads)
+        {
             ignored.insert(*index);
         }
     }
     ignored
 }
 
-fn unused_s3_literal(
+// Match a literal argv prefix, not an arbitrary string mentioning aws.
+// The destination and every other argument still go through the path scan.
+fn s3_download_sources(tokens: &[Tok]) -> HashSet<&str> {
+    use Tok::{Ident, Punct, Str};
+    let mut sources = HashSet::new();
+    let non_files: HashSet<_> = tokens
+        .windows(3)
+        .filter_map(|w| match w {
+            [Ident(name), Punct(b'='), Str(value)] if !egress::local_download_target(value) => {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    for (index, token) in tokens.iter().enumerate() {
+        if !matches!(token, Ident(name) if name == "run") {
+            continue;
+        }
+        let (args, close) = match &tokens[index + 1..] {
+            [Punct(b'('), Punct(b'['), args @ ..]
+                if index >= 2
+                    && matches!(&tokens[index - 2..index], [Ident(module), Punct(b'.')] if module == "subprocess") =>
+            {
+                (args, b']')
+            }
+            [Punct(b'('), args @ ..] if index == 0 || tokens[index - 1] != Punct(b'.') => {
+                (args, b')')
+            }
+            _ => continue,
+        };
+        let [
+            Str(aws),
+            Punct(b','),
+            Str(s3),
+            Punct(b','),
+            Str(cp),
+            Punct(b','),
+            Ident(source),
+            Punct(b','),
+            target,
+            Punct(end),
+            ..,
+        ] = args
+        else {
+            continue;
+        };
+        if aws != "aws" || s3 != "s3" || cp != "cp" || *end != close {
+            continue;
+        }
+        let local = match target {
+            Str(path) => egress::local_download_target(path),
+            Ident(name) => name != source && !non_files.contains(name.as_str()),
+            _ => false,
+        };
+        if local {
+            sources.insert(source.as_str());
+        }
+    }
+    sources
+}
+
+fn remote_s3_literal(
     text: &str,
     tokens: &[Tok],
     index: usize,
     span: &std::ops::Range<usize>,
     uses: &HashMap<&str, usize>,
+    downloads: &HashSet<&str>,
 ) -> bool {
     if index < 2 {
         return false;
@@ -1527,40 +1591,50 @@ fn unused_s3_literal(
     let [Tok::Ident(name), Tok::Punct(b'='), Tok::Str(value)] = &tokens[index - 2..=index] else {
         return false;
     };
-    let Some((bucket, key)) = value.strip_prefix("s3://").and_then(|s| s.split_once('/')) else {
-        return false;
-    };
-    if bucket.is_empty()
-        || !bucket
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-        || key.is_empty()
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._-%".contains(&b))
-        || key.split('/').any(|part| part == "..")
-    {
+    if !egress::s3_object_uri(value) {
         return false;
     }
     let literal = &text[span.clone()];
     let prefix = text[..span.start].rsplit('\n').next().unwrap_or_default();
-    uses.get(name.as_str()) == Some(&1)
-        && matches!(literal.as_bytes().first(), Some(b'\'' | b'"'))
-        && literal.get(1..literal.len() - 1) == Some(value)
-        && prefix
-            .strip_prefix(name)
-            .is_some_and(|tail| tail.trim() == "=")
-        && text[span.end..]
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
-        && !text[..span.start]
+    let suffix = text[span.end..].lines().next().unwrap_or_default().trim();
+    if !matches!(literal.as_bytes().first(), Some(b'\'' | b'"'))
+        || literal.get(1..literal.len() - 1) != Some(value)
+        || text[..span.start]
             .lines()
             .rev()
             .nth(1)
             .is_some_and(|line| line.ends_with('\\'))
+    {
+        return false;
+    }
+    let plain_assignment = |left: &str| {
+        left.strip_prefix(name)
+            .is_some_and(|tail| tail.trim() == "=")
+    };
+    match uses.get(name.as_str()) {
+        Some(1) => plain_assignment(prefix) && suffix.is_empty(),
+        Some(2) if downloads.contains(name.as_str()) && plain_assignment(prefix.trim_start()) => {
+            suffix.is_empty()
+                || suffix.strip_prefix('%').is_some_and(|format| {
+                    let format = format.trim();
+                    let fields = format
+                        .strip_prefix('(')
+                        .and_then(|s| s.strip_suffix(')'))
+                        .unwrap_or(format);
+                    let fields = fields.split(',').map(str::trim);
+                    let count = value.matches("%s").count();
+                    count > 0
+                        && fields.clone().count() == count
+                        && fields.into_iter().all(|field| {
+                            field.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                                && field
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        })
+                })
+        }
+        _ => false,
+    }
 }
 
 // Recognize a single remote directory default in an SSM script. Keep this

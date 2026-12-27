@@ -508,6 +508,69 @@ pub(super) fn aws_inventory_operand(args: &[String]) -> Option<usize> {
     }
 }
 
+/// Only a single-object download to a local file. An option that can read a
+/// file, an unknown option or a stream destination keeps ordinary path checks.
+pub(super) fn aws_download_source(args: &[String]) -> Option<usize> {
+    let mut words = args.iter().enumerate();
+    let mut operands = Vec::new();
+    while let Some((index, word)) = words.next() {
+        if word.is_empty() || word.contains(MAY_BE_REWRITTEN) || word.contains(['<', '>']) {
+            return None;
+        }
+        match word.as_str() {
+            "--no-progress" | "--quiet" | "--only-show-errors" | "--no-cli-pager" | "--dryrun" => {}
+            "--profile" | "--region" => {
+                let (_, value) = words.next()?;
+                if !plain_aws_option(value) {
+                    return None;
+                }
+            }
+            option if option.starts_with("--profile=") || option.starts_with("--region=") => {
+                if !plain_aws_option(option.split_once('=')?.1) {
+                    return None;
+                }
+            }
+            option if option.starts_with('-') => return None,
+            _ => operands.push((index, word.as_str())),
+        }
+    }
+    let [(_, "s3"), (_, "cp"), (index, uri), (_, target)] = operands.as_slice() else {
+        return None;
+    };
+    (s3_object_uri(uri) && local_download_target(target)).then_some(*index)
+}
+
+pub(super) fn s3_object_uri(uri: &str) -> bool {
+    let Some((bucket, key)) = uri.strip_prefix("s3://").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    !bucket.is_empty()
+        && !key.is_empty()
+        && bucket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-%".contains(&b))
+        && !key.split('/').any(|part| part == "..")
+}
+
+pub(super) fn local_download_target(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('-')
+        && !path.contains(':')
+        && !path.starts_with("/dev/")
+        && !path.starts_with("/proc/")
+}
+
+fn plain_aws_option(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// What may make the shell turn one written word into others: a glob, a brace
 /// list or something it computes.
 pub(super) const MAY_BE_REWRITTEN: &[char] = &[

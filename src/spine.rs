@@ -220,6 +220,12 @@ pub(crate) fn is_path_diagnostic(program: &str, args: &[String], cwd: &Path) -> 
         return false;
     }
     let path = match rest {
+        [flag, command] if action == "explain" && flag == "--command" => command,
+        [flag, command, json] | [json, flag, command]
+            if action == "explain" && flag == "--command" && json == "--json" =>
+        {
+            command
+        }
         [path] => path,
         [flag, path] if flag == "--json" => path,
         [path, flag] if flag == "--json" => path,

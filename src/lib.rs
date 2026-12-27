@@ -300,24 +300,7 @@ fn execute_hook_mode(
         return Ok(guard_write(hook_input, load));
     }
     let (config, ignored) = load(&hook_input.cwd)?;
-    let registry = PackRegistry::with_built_ins();
-    let mut outcomes = if hook_input.tool == ToolKind::Unknown {
-        vec![unsupported_tool_outcome(hook_input)]
-    } else if hook_input.tool == ToolKind::Mcp {
-        if config.mcp.screens(&hook_input.tool_name) {
-            evaluate_mcp(hook_input, &config, &registry)
-        } else {
-            Vec::new()
-        }
-    } else {
-        let commands = extract_commands(hook_input);
-        evaluate_commands(hook_input, &config, &registry, &commands)
-    };
-    apply_derived_registry(hook_input, &mut outcomes);
-    let mut decision = select_decision(&outcomes);
-    if std::env::var_os(broker::BROKER_SOCKET_ENV).is_some() {
-        point_at_broker(&mut decision);
-    }
+    let (decision, outcomes) = hook_decision(hook_input, &config);
     let mut rendered = render_decision(hook_input.protocol, &decision);
     // a loosening that is not applied is said, not silently dropped
     if let Some(ignored) = ignored {
@@ -347,8 +330,46 @@ fn execute_hook_mode(
     {
         append_stderr_line(&mut rendered, format!("Audit logging failed: {error}"));
     }
-
     Ok(rendered)
+}
+
+fn hook_decision(
+    hook_input: &HookInput,
+    config: &config::Config,
+) -> (Decision, Vec<CandidateOutcome>) {
+    let registry = PackRegistry::with_built_ins();
+    let mut outcomes = if hook_input.tool == ToolKind::Unknown {
+        vec![unsupported_tool_outcome(hook_input)]
+    } else if hook_input.tool == ToolKind::Mcp {
+        if config.mcp.screens(&hook_input.tool_name) {
+            evaluate_mcp(hook_input, config, &registry)
+        } else {
+            Vec::new()
+        }
+    } else {
+        let commands = extract_commands(hook_input);
+        evaluate_commands(hook_input, config, &registry, &commands)
+    };
+    apply_derived_registry(hook_input, &mut outcomes);
+    let mut decision = select_decision(&outcomes);
+    if std::env::var_os(broker::BROKER_SOCKET_ENV).is_some() {
+        point_at_broker(&mut decision);
+    }
+    (decision, outcomes)
+}
+
+/// Predict the Bash hook decision without running the command or recording
+/// an audit event. Use the same script inspection and policy as PreToolUse.
+pub fn explain_bash(command: &str, cwd: &Path, config: &config::Config) -> Decision {
+    let input = HookInput {
+        protocol: HookProtocol::ClaudeCode,
+        tool: ToolKind::Bash,
+        tool_name: "Bash".to_owned(),
+        cwd: cwd.to_owned(),
+        session_id: None,
+        raw_args: json!({"command": command}).to_string(),
+    };
+    hook_decision(&input, config).0
 }
 
 /// A Read or Grep of a file that would be refused is allowed when the file's

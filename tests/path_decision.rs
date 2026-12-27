@@ -222,6 +222,43 @@ fn test_of_a_directory_holding_protected_paths_is_a_denial_with_a_reason() {
 }
 
 #[test]
+fn explain_command_inspects_scripts_and_never_runs_the_command() {
+    let repo = repo("command");
+    fs::write(
+        repo.root.join("read.py"),
+        "open('data/holdings.csv').read()\n",
+    )
+    .unwrap();
+    for (command, expected) in [
+        ("python3 -I read.py", "deny"),
+        ("cat data/holdings.csv", "deny"),
+        (
+            "br comments add bd-1 -m 'see \"data/holdings.csv\"'",
+            "allow",
+        ),
+        ("touch should-not-exist", "allow"),
+    ] {
+        let (result, text) = json_ok(&repo, &["explain", "--command", command, "--json"]);
+        assert_eq!(result["schema_version"], "veil.command-decision.v1");
+        assert_eq!(
+            result["decision"]["action"], expected,
+            "{command}: {result}"
+        );
+        assert!(!text.contains("078-05-1120"));
+        if command == "python3 -I read.py" {
+            assert!(text.contains("found in script"));
+        }
+    }
+    assert!(!repo.root.join("should-not-exist").exists());
+    let invalid = veil(
+        &repo,
+        "plain",
+        &["explain", "notes.md", "--command", "cat notes.md"],
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+}
+
+#[test]
 fn explain_adds_the_match_that_decided_it() {
     let repo = repo("explain");
 

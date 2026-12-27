@@ -1,7 +1,7 @@
 {
   "schema_version": "operator.v1",
   "name": "veil",
-  "tool_version": "0.8.1",
+  "tool_version": "0.8.2",
   "contract_version": "1.0.0",
   "description": "Data exfiltration guard for AI coding agents. Bare `veil` is hook mode: it reads one Claude Code, Gemini CLI, Grok or GitHub Copilot pre-tool hook payload on stdin and prints that protocol's deny decision, or nothing when it does not block a Claude Code or Copilot call (see `hook_mode.stdout`). Subcommands include read-only discovery, diagnostics, Seatbelt sandbox launch, and brokered metadata processing, plus `install`/`uninstall` for the managed Claude hook entries.",
   "repository": "https://github.com/cmdrvl/veil",
@@ -19,6 +19,7 @@
       "veil operator --json",
       "veil test <PATH> [--json]",
       "veil explain <PATH> [--json]",
+      "veil explain --command <BASH> [--json]",
       "veil scan <DIR> [--json]",
       "veil sandbox --print-profile",
       "veil sandbox --dry-run",
@@ -80,9 +81,12 @@
     },
     {
       "name": "explain",
-      "description": "Explain allowlist, protected-pattern and pack matches for one path. Decides on the path only; file contents and message bodies are not read. With --json the output is a veil.path-decision.v1 document.",
-      "arguments": [{ "name": "path", "type": "file_path", "position": 0, "required": true, "description": "Path to inspect" }],
-      "options": [{ "name": "json", "flag": "--json", "type": "flag", "description": "Emit the path inspection as JSON" }],
+      "description": "Explain one path or predict the Bash hook decision with --command. In path mode file contents and message bodies are not read. Command mode inspects scripts as text without running the command. With --json the output is a veil.path-decision.v1 or veil.command-decision.v1 document.",
+      "arguments": [{ "name": "path", "type": "file_path", "position": 0, "required": false, "description": "Path to inspect, required unless --command is supplied" }],
+      "options": [
+        { "name": "command", "flag": "--command", "type": "string", "description": "One Bash command to inspect instead of a path" },
+        { "name": "json", "flag": "--json", "type": "flag", "description": "Emit the decision as JSON" }
+      ],
       "read_only": true,
       "guard_preflight_required": true
     },

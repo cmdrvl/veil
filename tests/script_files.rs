@@ -344,11 +344,53 @@ fn an_inert_s3_assignment_is_not_a_local_path() {
     for command in [
         "aws s3 cp exports/x.csv s3://some-bucket/registry/",
         "aws s3 sync exports s3://some-bucket/registry/",
-        "aws s3 cp s3://some-bucket/registry/exports/x.csv .",
+        "aws s3 cp s3://some-bucket/registry/exports/x.csv -",
     ] {
         assert_denied(&repo, command);
     }
     assert_allowed(&repo, "aws s3 ls s3://some-bucket/registry/exports/x.csv");
+    assert_allowed(&repo, "aws s3 cp s3://some-bucket/registry/exports/x.csv .");
+}
+
+#[test]
+fn a_formatted_s3_source_can_feed_a_download_without_hiding_local_reads() {
+    let repo = repo("s3-download");
+    user::write_config(
+        &repo.root,
+        "[sensitivity]\nprotected = [\"exports/**\", \"*.csv\"]\n",
+    );
+    let script = r#"def sync(version, name, local_tmp_path):
+    key = "s3://some-bucket/registry/versions/v%s/exports/%s" % (version, name)
+    run("aws", "s3", "cp", key, local_tmp_path)
+"#;
+    repo.write("sync.py", script);
+    assert_allowed(&repo, "python3 -I sync.py");
+    repo.write(
+        "sync.py",
+        &script.replace(
+            "run(\"aws\", \"s3\", \"cp\", key, local_tmp_path)",
+            "subprocess.run(['aws', 's3', 'cp', key, 'output.csv'])",
+        ),
+    );
+    assert_allowed(&repo, "python3 -I sync.py");
+    for body in [
+        format!("{script}    open(key).read()"),
+        format!("{script}    open('exports/x.csv').read()"),
+        format!("{script}    open('exports/' + 'x.csv').read()"),
+        format!("{script}    open(f'{{key}}').read()"),
+        script.replace("key, local_tmp_path", "key, '-'"),
+        script.replace("key, local_tmp_path", "'exports/x.csv', key"),
+        script.replace("key, local_tmp_path", "key, 's3://other/object'"),
+        script.replace("key, local_tmp_path", "key, 'file:///exports/x.csv'"),
+        script.replace("key, local_tmp_path", "key, local_tmp_path, '--unknown'"),
+        script.replace("run(", "other.run("),
+        script.replace("run(", "read("),
+        script.replace("    run(", "    local_tmp_path = '-'\n    run("),
+        script.replace("version, name)", "version, open('exports/x.csv').read())"),
+    ] {
+        repo.write("sync.py", &body);
+        assert!(call(&repo, "python3 -I sync.py").denied(), "{body}");
+    }
 }
 
 #[test]

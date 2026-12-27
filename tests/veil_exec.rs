@@ -149,6 +149,7 @@ fn diagnostics_require_the_running_binary_and_a_single_path() {
     let (repo_root, home) = repo("");
     for command in [
         "veil explain protected/x.csv".to_owned(),
+        "veil explain --command 'cat protected/x.csv' --json".to_owned(),
         "veil test protected/x.csv --json".to_owned(),
         format!("{VEIL} explain --json protected/x.csv"),
     ] {
@@ -160,6 +161,8 @@ fn diagnostics_require_the_running_binary_and_a_single_path() {
         "veil explain protected/x.csv --raw",
         "veil test protected/x.csv < protected/y.csv",
         "veil explain protected/x.csv && cat protected/x.csv",
+        "veil explain --command 'cat protected/x.csv' && cat protected/x.csv",
+        "./tools/veil explain --command protected/x.csv",
         "PATH=./tools veil test protected/x.csv",
         "./tools/veil explain protected/x.csv",
         "veil test \"$unknown\" protected/x.csv",

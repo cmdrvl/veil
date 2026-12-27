@@ -1022,15 +1022,23 @@ fn argv_path_words(
 
     // as written: what a word follows includes the redirections
     let written: Vec<&str> = args.iter().map(String::as_str).collect();
-    let remote = (names_stand
-        && program == "aws"
-        && command.computed.is_empty()
-        && command.patterns.is_empty()
-        && args == handed)
-        .then(|| egress::aws_inventory_operand(args))
-        .flatten();
+    let known_args =
+        names_stand && command.computed.is_empty() && command.patterns.is_empty() && args == handed;
+    let remote = if known_args && program == "aws" {
+        // only_written clears the destination. Determine the direction from
+        // the original arguments, including the distinction between a file and -.
+        egress::aws_inventory_operand(args)
+            .or_else(|| egress::aws_download_source(command.words_with_redirections()))
+    } else {
+        None
+    };
+    let comment = if known_args && program == "br" {
+        br_comment_text(&written)
+    } else {
+        None
+    };
     for (index, &word) in written.iter().enumerate() {
-        if remote == Some(index) {
+        if remote == Some(index) || comment == Some(index) {
             continue;
         }
         if is_redirection_word(word) {
@@ -1106,6 +1114,28 @@ fn argv_path_words(
     }
 
     words
+}
+
+/// A plain `br comments add` has one message argument. Its contents are
+/// already in the command. File and database options still name local files.
+fn br_comment_text(args: &[&str]) -> Option<usize> {
+    let ["comments", "add", id, tail @ ..] = args else {
+        return None;
+    };
+    if id.is_empty()
+        || id.starts_with('-')
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+    {
+        return None;
+    }
+    match tail {
+        ["-m" | "--message" | "--content", text] if !text.starts_with('-') => Some(4),
+        [text] if text.starts_with("--message=") || text.starts_with("--content=") => Some(3),
+        [text] if !text.starts_with('-') => Some(3),
+        _ => None,
+    }
 }
 
 /// The words of `args` that are not redirections. An attached redirection
